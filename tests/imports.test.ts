@@ -393,6 +393,17 @@ test("TS/JS aliases resolve through the nearest tsconfig or jsconfig paths and b
   expect(index.files["js/main.js"].imports).toEqual(["js/lib/x.js"]);
 });
 
+test("an alias capture holding a $ replacement pattern is substituted literally", () => {
+  // String.replace expands `$&`, `$'` and `$$` in a string replacement; the capture is the import's own text.
+  const { index } = scanIndex({
+    "tsconfig.json": '{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }',
+    "main.ts": 'import a from "@/$&a";\nimport b from "@/$$b";\n',
+    "src/$&a.ts": ONE_LINE,
+    "src/$$b.ts": ONE_LINE,
+  });
+  expect(index.files["main.ts"].imports).toEqual(["src/$&a.ts", "src/$$b.ts"]);
+});
+
 test("a named import also links the file declaring each name behind the module's re-exports", () => {
   const { index } = scanIndex({
     "src/index.ts": [

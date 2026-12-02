@@ -393,6 +393,16 @@ function patternCapture(pattern: string, specifier: string): string | null {
   return fits ? specifier.slice(prefix.length, specifier.length - suffix.length) : null;
 }
 
+/**
+ * A `paths` target with its `*` replaced by the capture, spliced rather than passed to
+ * `String.replace`, which would expand `$&`, `$'` or `$$` in the capture (the import's own text).
+ * TypeScript allows at most one `*` per target; a target without one is used as it is.
+ */
+function substituteStar(target: string, capture: string): string {
+  const star = target.indexOf("*");
+  return star < 0 ? target : target.slice(0, star) + capture + target.slice(star + 1);
+}
+
 /** The longest-prefix `paths` pattern's first target that resolves, else `baseUrl` + the specifier. */
 function resolveAlias(rootDir: string, importer: string, specifier: string): string | null {
   const aliases = nearestAliases(rootDir, importer);
@@ -406,7 +416,7 @@ function resolveAlias(rootDir: string, importer: string, specifier: string): str
     }
   }
   for (const target of best?.targets ?? []) {
-    const base = path.posix.join(aliases.pathsBase, target.replace("*", best!.capture));
+    const base = path.posix.join(aliases.pathsBase, substituteStar(target, best!.capture));
     const found = resolveTsJsPath(rootDir, base);
     if (found) return found;
   }
