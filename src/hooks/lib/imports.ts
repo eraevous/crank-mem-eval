@@ -395,7 +395,7 @@ function patternCapture(pattern: string, specifier: string): string | null {
 
 /**
  * A `paths` target with its `*` replaced by the capture, spliced rather than passed to
- * `String.replace`, which would expand `$&`, `$'` or `$$` in the capture (the import's own text).
+ * `String.replace`, which would expand `$&`, `$'` or `$$` in the capture (text from the specifier).
  * TypeScript allows at most one `*` per target; a target without one is used as it is.
  */
 function substituteStar(target: string, capture: string): string {
