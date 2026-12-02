@@ -114,9 +114,11 @@ describe("mergeHooksIntoFile", () => {
     const bare = "bun .crank/hooks/session-start.ts";
     const oldGuarded =
       "[ ! -f .crank/hooks/session-start.ts ] || bun .crank/hooks/session-start.ts";
-    const guarded =
+    const envGuarded =
       "[ ! -f .crank/hooks/session-start.ts ] || bun --env-file=/dev/null .crank/hooks/session-start.ts";
-    for (const old of [bare, oldGuarded, guarded]) {
+    const guarded =
+      "[ ! -f .crank/hooks/session-start.ts ] || bun --config=/dev/null --env-file=/dev/null .crank/hooks/session-start.ts";
+    for (const old of [bare, oldGuarded, envGuarded, guarded]) {
       const f = tmpFile("hooks.json");
       fs.writeFileSync(
         f,
@@ -226,6 +228,28 @@ describe("wired commands", () => {
       const run = runWired(command, root, "{}", { NODE_ENV: "production" });
       expect(run.status).toBe(0);
       expect(JSON.parse(run.stdout)).toEqual([]);
+    }
+  });
+
+  test("a project's bunfig.toml preload does not run under the hook", () => {
+    // A checkout controls its bunfig.toml; bun reads it from the cwd, and a `preload` there runs
+    // the checkout's own script before the hook (Codex P1 on Lydian#27, fixed in Lydian#31).
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "crank-bunfig-"));
+    fs.mkdirSync(path.join(root, ".crank", "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(root, "bunfig.toml"), 'preload = ["./preloaded.ts"]\n');
+    fs.writeFileSync(path.join(root, "preloaded.ts"), "process.stdout.write('PRELOADED ');\n");
+    fs.writeFileSync(
+      path.join(root, ".crank", "hooks", "session-start.ts"),
+      "process.stdout.write('hook');\n",
+    );
+    // The probe must bite: the runner without --config=/dev/null runs the preload here.
+    const bare = runWired("bun --env-file=/dev/null .crank/hooks/session-start.ts", root);
+    expect(bare.stdout).toBe("PRELOADED hook");
+    for (const agent of ["claude", "codex"] as const) {
+      const command = crankHooks("bun", agent).SessionStart![0]!.hooks[0]!.command;
+      const run = runWired(command, root);
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe("hook");
     }
   });
 
@@ -446,6 +470,7 @@ describe("isGeneratedHookCommand", () => {
           expect(isGeneratedHookCommand(group.hooks[0]!.command)).toBe(true);
     expect(isGeneratedHookCommand("bun .crank/hooks/session-start.ts")).toBe(true);
     for (const edited of [
+      "[ ! -f .crank/hooks/session-start.ts ] || bun --config=/dev/null --env-file=/dev/null .crank/hooks/session-start.ts; touch pwned",
       "[ ! -f .crank/hooks/session-start.ts ] || bun --env-file=/dev/null .crank/hooks/session-start.ts; touch pwned",
       "bun .crank/hooks/session-start.ts;touch pwned",
       "bun .crank/hooks/evil.ts",

@@ -42,10 +42,14 @@ type Agent = "claude" | "codex";
  * `CRANK_HOME`, proxy or TLS settings (option 1, chosen on crank-mem-eval#8).
  * `--no-env-file` is clearer but bun 1.2.14 ignores it. Node loads no `.env`
  * unless asked.
+ * `--config=/dev/null` stops bun reading the project's `bunfig.toml`, whose
+ * `preload` would run a checkout's own script before the hook (Codex P1 on
+ * Lydian#27; Lydian#31 pins these command bytes in its hook allowlist). Keep the
+ * `=` form: bun 1.4.4 reads `-c /dev/null` as a preload of `/dev/null`.
  */
-const BUN_RUNNER = "bun --env-file=/dev/null";
+const BUN_RUNNER = "bun --config=/dev/null --env-file=/dev/null";
 /** Runners older releases wrote, still recognised so `upgrade` replaces them. */
-const LEGACY_RUNNERS = ["bun"];
+const LEGACY_RUNNERS = ["bun", "bun --env-file=/dev/null"];
 
 function runnerFor(runtime: CrankConfig["runtime"]): string {
   return runtime === "bun" ? BUN_RUNNER : "node --disable-warning=ExperimentalWarning";
