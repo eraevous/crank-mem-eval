@@ -6,6 +6,9 @@ on:
     # pull_request run; ci.yml does the same.
     branches: [main, "crk/**"]
   pull_request:
+# Lydian's reusable workflow asks for contents: read and nothing more; a caller caps it.
+permissions:
+  contents: read
 jobs:
   checks:
     uses: eraevous/Lydian/.github/workflows/kairos-checks.yml@main
