@@ -5,7 +5,15 @@ import type { Position } from "../hooks/lib/memory.ts";
 import { shellReadPaths } from "../hooks/lib/shell-reads.ts";
 import { redact, stripBlocks } from "./redact.ts";
 
-/** `paths`: raw path strings the delta's tool calls name, each once, in first-seen order. */
+/**
+ * `paths`: raw path strings the delta's tool calls name, each once, in first-seen order. Only a call with a
+ * successful result in the file counts: a denied, errored or still-pending call names no path, since a digest
+ * shares observations into another project on these paths' authority. A successful result in the delta whose call
+ * lies before it names that call's paths here, so a call pending at an earlier cut is not lost.
+ * Naming is at least once, not exactly once: a call whose result was already in the file when an earlier digest
+ * cut before it is named by both digests. `paths` only gates which projects a digest may route to and which
+ * earlier rows its prompt shows (`digest-job.ts` → `touched`); it adds no row and feeds no count or rank.
+ */
 export type Distilled = {
   text: string;
   next: Position | null;
@@ -43,6 +51,7 @@ type Call = { name: string; skip: boolean; sensitive: boolean };
 export function distill(file: string, after: Position | null, maxChars: number): Distilled {
   const all = readRecords(file);
   const calls = indexCalls(all);
+  const named = namedPaths(all, succeededCalls(all));
   const covered = coveredRecords(all, after);
 
   const kept: Kept = { parts: [], length: 0, truncated: false };
@@ -55,7 +64,7 @@ export function distill(file: string, after: Position | null, maxChars: number):
     if (text && !keep(kept, text, maxChars)) break;
     if (conversation) {
       records++;
-      for (const p of toolPaths(r)) paths.add(p);
+      for (const p of toolPaths(r, named)) paths.add(p);
     }
     next = positionOf(r) ?? next;
     if (kept.truncated) break;
@@ -80,14 +89,39 @@ function keep(kept: Kept, text: string, maxChars: number): boolean {
   return true;
 }
 
-function toolPaths(r: Rec): string[] {
+/**
+ * The paths a covered record names: its own successful calls', and, for each successful result it holds, that
+ * result's call's, so a call still pending when an earlier delta was cut names its paths in the delta its result
+ * lands in. A call and its result in the same delta name the same paths once (the caller's set dedupes).
+ */
+function toolPaths(r: Rec, named: Map<string, string[]>): string[] {
   const out: string[] = [];
   for (const b of blocksOf(r)) {
-    if (b.type !== "tool_use" || !isObj(b.input)) continue;
-    const { file_path, path: p, notebook_path, command } = b.input;
-    for (const v of [file_path, p, notebook_path]) if (typeof v === "string") out.push(v);
-    if (b.name === "Bash" && typeof command === "string") out.push(...shellReadPaths(command));
+    const id = b.type === "tool_use" ? b.id : b.type === "tool_result" ? b.tool_use_id : undefined;
+    if (typeof id === "string") out.push(...(named.get(id) ?? []));
   }
+  return out;
+}
+
+/** The paths each successful call's input names, by tool_use id. */
+function namedPaths(all: Rec[], succeeded: Set<string>): Map<string, string[]> {
+  const named = new Map<string, string[]>();
+  for (const r of all) {
+    for (const b of blocksOf(r)) {
+      if (b.type === "tool_use" && typeof b.id === "string" && succeeded.has(b.id)) {
+        named.set(b.id, inputPaths(b));
+      }
+    }
+  }
+  return named;
+}
+
+function inputPaths(b: Block): string[] {
+  if (!isObj(b.input)) return [];
+  const { file_path, path: p, notebook_path, command } = b.input;
+  const out: string[] = [];
+  for (const v of [file_path, p, notebook_path]) if (typeof v === "string") out.push(v);
+  if (b.name === "Bash" && typeof command === "string") out.push(...shellReadPaths(command));
   return out;
 }
 
@@ -132,6 +166,24 @@ function blocksOf(r: Rec): Block[] {
   return Array.isArray(content) ? content.filter(isObj) : [];
 }
 
+/**
+ * The tool_use ids with a result in the file that is not an error. A call the user or a hook denied gets an
+ * `is_error: true` result; a call with no result yet (pending, or the session died) is absent.
+ */
+function succeededCalls(all: Rec[]): Set<string> {
+  const ok = new Set<string>();
+  const failed = new Set<string>();
+  for (const r of all) {
+    if (r.type !== "user") continue;
+    for (const b of blocksOf(r)) {
+      if (b.type !== "tool_result" || typeof b.tool_use_id !== "string") continue;
+      (b.is_error === false || b.is_error === undefined ? ok : failed).add(b.tool_use_id);
+    }
+  }
+  for (const id of failed) ok.delete(id);
+  return ok;
+}
+
 /** Every tool_use id in the file, so a result in a delta keeps its call's name and treatment. */
 function indexCalls(all: Rec[]): Map<string, Call> {
   const calls = new Map<string, Call>();
@@ -151,10 +203,12 @@ function indexCalls(all: Rec[]): Map<string, Call> {
 
 function touchesSensitiveFile(name: string, input: unknown): boolean {
   if (!isObj(input)) return false;
-  const { file_path, path: p, command } = input;
-  const candidates = [file_path, p].filter((v): v is string => typeof v === "string");
+  const { file_path, path: p, notebook_path, command } = input;
+  const candidates = [file_path, p, notebook_path].filter(
+    (v): v is string => typeof v === "string",
+  );
   if (name === "Bash" && typeof command === "string") {
-    candidates.push(...command.split(/\s+/).map((t) => t.replace(/["']/g, "")));
+    candidates.push(...command.replace(/["']/g, "").split(/[\s|&;<>()`$]+/));
   }
   return candidates.some((c) => c !== "" && isSensitiveFile(path.posix.basename(c)));
 }

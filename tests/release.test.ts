@@ -166,7 +166,7 @@ function run(
 }
 
 function installSh(args: string[], env: Record<string, string>) {
-  return run("sh", [path.join(REPO_ROOT, "scripts/install-release.sh"), ...args], env);
+  return run("sh", [path.join(REPO_ROOT, "install.sh"), ...args], env);
 }
 
 function incoming(H: string): string[] {
@@ -263,6 +263,15 @@ describe("install.sh", () => {
     expect(again.status).toBe(0);
     expect(fs.readdirSync(path.join(t.H, "versions"))).toEqual([V]);
     expect(fs.existsSync(marker)).toBe(true);
+  }, 60_000);
+
+  test("a recorded latest older than the installed version is checked again", async () => {
+    const t = await installer();
+    const stale = { version: "0.9.0", tag: "v0.9.0", releasedAt: "2026-01-01T00:00:00.000Z" };
+    fs.writeFileSync(path.join(t.H, "update.json"), JSON.stringify({ latest: stale }));
+    expect(installSh(["--yes", "--bin-dir", t.bin], t.env).status).toBe(0);
+    const state = JSON.parse(fs.readFileSync(path.join(t.H, "update.json"), "utf-8"));
+    expect(state.latest.version).toBe(V);
   }, 60_000);
 
   test("without --bin-dir the link lands in ~/.local/bin", async () => {
@@ -475,12 +484,20 @@ describe("self-install from a clone install", () => {
 
   test("without --yes and a tty the link is replaced, projects stay, and the re-run is printed", async () => {
     const t = await cloneInstall();
+    // A second registered root whose config is gone holds no install, so it is not offered.
+    const Q = tempDir("crank-release-unwired-");
+    expect(spawnSync("git", ["init", "-q"], { cwd: Q }).status).toBe(0);
+    expect(runCli(Q, ["init", "--yes"], { CRANK_HOME: t.H, HOME: t.HOME }).status).toBe(0);
+    fs.rmSync(path.join(Q, ".crank/config.json"));
     const result = installSh(["--bin-dir", t.bin], t.env);
     expect(result.status).toBe(0);
     expect(fs.readlinkSync(path.join(t.bin, "crank-mem"))).toBe(
       path.join(t.H, "current/bin/crank-mem"),
     );
     expect(t.config().clone_root).toBe(t.K);
+    expect(result.stdout).toContain("1 project runs hooks from another crank-mem");
+    expect(result.stdout).toContain(fs.realpathSync(t.P));
+    expect(result.stdout).not.toContain(fs.realpathSync(Q));
     expect(result.stdout).toContain("crank-mem self-install --yes");
   }, 60_000);
 
@@ -529,16 +546,27 @@ describe("self-uninstall", () => {
       const file = path.join(P, ".claude/settings.local.json");
       return fs.existsSync(file) ? fs.readFileSync(file, "utf-8") : "";
     };
-    return { H, HOME, bin, P, uninstall, settings };
+    /** A second registered project whose `.crank/config.json` was removed after init. */
+    const unwiredRoot = () => {
+      const Q = tempDir("crank-release-unwired-");
+      expect(spawnSync("git", ["init", "-q"], { cwd: Q }).status).toBe(0);
+      expect(runInstalled(H, Q, ["init", "--yes"], { HOME }).status).toBe(0);
+      fs.rmSync(path.join(Q, ".crank/config.json"));
+      return Q;
+    };
+    return { H, HOME, bin, P, uninstall, settings, unwiredRoot };
   }
 
   test("with --yes every registered project is uninstalled, then the tool's files go", () => {
     const t = installedSetup();
+    const Q = t.unwiredRoot();
     expect(t.settings()).toContain(".crank/hooks");
     const result = t.uninstall(["--yes"]);
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
     expect(t.settings()).not.toContain(".crank/hooks");
+    expect(result.stdout).toContain(`uninstalling from ${fs.realpathSync(t.P)}`);
+    expect(result.stdout).not.toContain(fs.realpathSync(Q));
     expect(fs.existsSync(path.join(t.P, ".crank/config.json"))).toBe(true);
     for (const gone of [path.join(t.H, "versions"), path.join(t.H, "current")]) {
       expect(fs.existsSync(gone)).toBe(false);
@@ -550,10 +578,12 @@ describe("self-uninstall", () => {
 
   test("without --yes and without a tty, projects stay wired and are listed", () => {
     const t = installedSetup();
+    const Q = t.unwiredRoot();
     const result = t.uninstall();
     expect(result.status).toBe(0);
     expect(t.settings()).toContain(".crank/hooks");
     expect(result.stdout).toContain(fs.realpathSync(t.P));
+    expect(result.stdout).not.toContain(fs.realpathSync(Q));
     expect(fs.existsSync(path.join(t.H, "versions"))).toBe(false);
     expect(fs.existsSync(path.join(t.H, "current"))).toBe(false);
     expect(() => fs.lstatSync(path.join(t.bin, "crank-mem"))).toThrow();
@@ -566,7 +596,7 @@ describe("self-uninstall", () => {
     fs.writeFileSync(path.join(t.H, "bin/askpass"), "");
     fs.writeFileSync(path.join(t.H, "crank.db"), "");
     for (const dir of ["spool", "seen"]) fs.mkdirSync(path.join(t.H, dir), { recursive: true });
-    for (const file of ["projects.json", "dashboard.json", "update.json"]) {
+    for (const file of ["projects.json", "dashboard.json", "update.json", "untouched.json"]) {
       if (!fs.existsSync(path.join(t.H, file))) fs.writeFileSync(path.join(t.H, file), "{}");
     }
     const result = t.uninstall(["--yes", "--purge"]);
@@ -634,7 +664,7 @@ describe("self-uninstall", () => {
 describe("release script", () => {
   const SCRIPT = path.join(REPO_ROOT, "scripts/release.ts");
   const PKG =
-    '{\n  "name": "fixture",\n  "version": "1.0.0",\n  "scripts": {\n    "typecheck": "true",\n    "format:check": "true",\n    "test": "TEST"\n  }\n}\n';
+    '{\n  "name": "fixture",\n  "version": "1.0.0",\n  "scripts": {\n    "typecheck": "true",\n    "format:check": "true",\n    "lint:health": "true",\n    "test": "TEST"\n  }\n}\n';
 
   /** A git env with a fixed identity and no user or system config, so no signing or hooks apply. */
   function gitEnv(): Record<string, string> {
@@ -687,6 +717,7 @@ describe("release script", () => {
     const r = repo();
     const run = release(r.work, r.env, "patch", "--yes");
     expect(run.status).toBe(0);
+    expect(run.stdout).toContain("release: bun run lint:health");
     expect(run.stdout).toContain("pushed v1.0.1");
     expect(r.git(r.remote, "rev-parse", "v1.0.1^{commit}")).toBe(
       r.git(r.remote, "rev-parse", "main"),

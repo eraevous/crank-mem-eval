@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f .crank/hooks/session-start.ts ] || bun --config=/dev/null --env-file=/dev/null .crank/hooks/session-start.ts",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f .crank/hooks/post-write.ts ] || bun --config=/dev/null --env-file=/dev/null .crank/hooks/post-write.ts",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

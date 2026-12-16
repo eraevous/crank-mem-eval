@@ -2,11 +2,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type * as sqlite from "node:sqlite";
 import { CRANK_DIR, errorMessage } from "./config.ts";
-import { runGit } from "./activity.ts";
 import * as queries from "./memory-read.ts";
+import { worktreeMain } from "./owner.ts";
 import { migrate, SCHEMA_VERSION, userVersion } from "./memory-schema.ts";
 import * as searching from "./memory-search.ts";
 import * as writes from "./memory-write.ts";
+import type { Neighbour } from "./related-files.ts";
 import { saveCurrentStore, snapshotBeforeMigration } from "./store-upkeep.ts";
 import type {
   ConsolidationOutcome,
@@ -18,6 +19,7 @@ import type {
   ProposalRow,
   ProposalState,
   StaleRow,
+  StoreStatus,
 } from "./wire.ts";
 
 // The memory store: <project>/.crank/memory.db, one SQLite file per project
@@ -25,25 +27,23 @@ import type {
 // process.getBuiltinModule on each open, so a runtime without it degrades to
 // "unreadable" instead of failing at import time.
 
+export { samePosition } from "./memory-write.ts";
+
 export const MEMORY_FILE = "memory.db";
-export const MEMORY_OLDER_NOTE =
-  "crank-mem: memory.db predates this version; run `crank-mem upgrade`.";
-export const MEMORY_NEWER_NOTE =
-  "crank-mem: memory.db is newer than this version; run `crank-mem upgrade`.";
-export const MEMORY_UNREADABLE_NOTE = "crank-mem: .crank/memory.db is not a readable database.";
-export const NO_MEMORY_NOTE = "crank-mem: no memory exists yet.";
 export type MemoryReader = Omit<
   Memory,
   "appendDigest" | "recordRejection" | "putVectors" | "recordConsolidation" | "maintain"
 >;
 export type MemoryRead =
   | { status: "open"; memory: MemoryReader }
-  | { status: "missing" | "older" | "newer" | "unreadable" };
+  | { status: Exclude<StoreStatus, "open"> };
 /** migratedFrom: the version the open migrated from (0 for a fresh store), null when it applied no step. */
 export type MemoryWrite =
   | { status: "open"; memory: Memory; migratedFrom: number | null }
   | { status: "newer" | "unreadable" }
   | { status: "unmigrated"; detail: string };
+/** A read's result: `fn`'s answer over an open store, or the `StoreStatus` it read as. */
+export type StoreRead<T> = { status: "open"; value: T } | { status: Exclude<StoreStatus, "open"> };
 export type StoreMigration =
   | { status: "absent" | "current" | "newer" }
   | { status: "migrated"; from: number; to: number }
@@ -65,6 +65,8 @@ export type NewObservation = {
   facts: string[];
   filesRead: string[];
   filesModified: string[];
+  /** Files of other projects this observation cites, by project name. */
+  refs: { project: string; path: string; kind: "read" | "modified" }[];
 };
 export type DigestInput = {
   session: SessionKey;
@@ -76,18 +78,24 @@ export type DigestInput = {
   observations: NewObservation[];
   proposals: { kind: ProposalKind; bullet: string }[];
   stale: { id: number; reason: string }[];
+  /** The project whose digest this row shares, null for the store's own digest. */
+  origin: string | null;
+  /** Names of the projects this digest's session also worked in. */
+  links: string[];
 };
-type SearchHit = ObservationLine;
+/** A search result with its fused reciprocal-rank score, above 0. */
+type SearchHit = { line: ObservationLine; score: number };
 export type SearchQuery = {
   text: string;
   vector: { model: string; values: Float32Array } | null;
   limit: number;
   type: ObservationType | null;
   sinceMs: number | null;
-  file: string | null;
+  /** Rows linked to any of these paths; null means no file filter. */
+  files: string[] | null;
   stale: boolean;
-  /** Files whose linked rows form the graph list: seeds' rows first, then neighbours'; both empty means no graph list. */
-  related: { seeds: string[]; neighbours: string[] };
+  /** Files whose linked rows form the graph list, ranked by the weight the files pass on; both empty means no graph list. */
+  related: { seeds: string[]; neighbours: Neighbour[] };
 };
 type MemoryStats = {
   observations: number;
@@ -134,7 +142,7 @@ export interface Memory {
   search(query: SearchQuery): SearchHit[];
   /** Lines newest first by `(created_at, id)`, strictly older than `before` when it is set. */
   list(
-    q: Pick<SearchQuery, "limit" | "type" | "file" | "stale"> & {
+    q: Pick<SearchQuery, "limit" | "type" | "files" | "stale"> & {
       before: { createdAtMs: number; id: number } | null;
     },
   ): ObservationLine[];
@@ -143,6 +151,12 @@ export interface Memory {
   recent(limit: number): ObservationLine[];
   latestNextSteps(): string | null;
   fileHistory(relPath: string, limit: number): ObservationLine[];
+  /** Each existing id's dedupe key (normalized title and narrative), equal across stores for equal text. */
+  contentHashes(ids: number[]): Map<number, string>;
+  /** Distinct project names in the stored links and the observations' refs, sorted. */
+  links(): string[];
+  /** Other projects' files cited by observations on `relPath`, by the newest citing observation first. */
+  pairedPaths(relPath: string, limit: number): { project: string; path: string }[];
   stats(model: string, sinceMs: number): MemoryStats;
   /** Pending proposals and unreviewed stale rows, oldest first; `limit` caps each list. */
   pending(limit: number): PendingWork;
@@ -167,22 +181,27 @@ export interface Memory {
 }
 
 /**
- * The store for the project at `root`. A linked worktree (`.git` is a file)
- * shares its main checkout's store when that checkout is initialized.
+ * The store for the project at `root`. A linked worktree shares its main checkout's store
+ * when that checkout is installed (`owner.ts` → `worktreeMain`).
  */
 export function memoryPath(root: string): string {
-  const own = path.join(root, CRANK_DIR, MEMORY_FILE);
+  return path.join(worktreeMain(root) ?? root, CRANK_DIR, MEMORY_FILE);
+}
+
+/**
+ * Opens a store to read, or returns null when the file is missing (node:sqlite creates a missing file on open).
+ * Read-write: under bun a read-only open of a closed WAL store with no -shm fails.
+ */
+function openForRead(mod: typeof sqlite, file: string): sqlite.DatabaseSync | null {
+  if (!fs.existsSync(file)) return null;
+  const db = new mod.DatabaseSync(file, { timeout: 200 });
   try {
-    if (!fs.statSync(path.join(root, ".git")).isFile()) return own;
-  } catch {
-    return own;
+    db.exec("PRAGMA query_only=ON");
+  } catch (err) {
+    db.close();
+    throw err;
   }
-  const r = runGit(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 500);
-  if ("error" in r) return own;
-  const main = path.dirname(r.stdout.trim());
-  return fs.existsSync(path.join(main, CRANK_DIR, "config.json"))
-    ? path.join(main, CRANK_DIR, MEMORY_FILE)
-    : own;
+  return db;
 }
 
 export function openMemory(file: string, mode: "read"): MemoryRead;
@@ -191,13 +210,16 @@ export function openMemory(file: string, mode: "read" | "write"): MemoryRead | M
   const mod = process.getBuiltinModule("node:sqlite") as typeof sqlite | undefined;
   if (!mod) return { status: "unreadable" };
   const read = mode === "read";
-  // node:sqlite creates a missing file on open, so a reader checks first.
-  if (read && !fs.existsSync(file)) return { status: "missing" };
   let db: sqlite.DatabaseSync | undefined;
   try {
-    if (!read) fs.mkdirSync(path.dirname(file), { recursive: true });
-    db = new mod.DatabaseSync(file, { timeout: read ? 200 : 10000 });
-    if (read) db.exec("PRAGMA query_only=ON");
+    if (read) {
+      const opened = openForRead(mod, file);
+      if (opened === null) return { status: "missing" };
+      db = opened;
+    } else {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      db = new mod.DatabaseSync(file, { timeout: 10000 });
+    }
     const v = userVersion(db);
     if (v > SCHEMA_VERSION) {
       db.close();
@@ -205,11 +227,7 @@ export function openMemory(file: string, mode: "read" | "write"): MemoryRead | M
     }
     return read ? readerAt(db, file, v) : writerAt(db, file, v);
   } catch {
-    try {
-      db?.close();
-    } catch {
-      /* already closed or never opened */
-    }
+    db?.close();
     return { status: "unreadable" };
   }
 }
@@ -246,29 +264,80 @@ function writerAt(db: sqlite.DatabaseSync, file: string, v: number): MemoryWrite
   return { status: "open", memory: createMemory(db, file), migratedFrom: from };
 }
 
-const READ_NOTES: Record<Exclude<MemoryRead["status"], "open">, string> = {
-  missing: NO_MEMORY_NOTE,
-  older: MEMORY_OLDER_NOTE,
-  newer: MEMORY_NEWER_NOTE,
-  unreadable: MEMORY_UNREADABLE_NOTE,
-};
+/**
+ * A query that failed on a store that opened (a missing table, a damaged page, a lock past the
+ * timeout) reads as "unreadable"; any other error is a bug in the reader and propagates.
+ */
+function unreadableOr(err: unknown): { status: "unreadable" } {
+  if ((err as { code?: unknown } | null)?.code === "ERR_SQLITE_ERROR")
+    return { status: "unreadable" };
+  throw err;
+}
 
-/** `fn`'s answer over the store, opened read-only and closed after; a store that does not open answers its note. */
-export async function withReader<T>(
-  file: string,
-  fn: (memory: MemoryReader) => T | Promise<T>,
-): Promise<T | { note: string }> {
-  const opened = openMemory(file, "read");
-  if (opened.status !== "open") return { note: READ_NOTES[opened.status] };
+/**
+ * `fn`'s answer over the store of the project at `root`, opened to read and closed after; `fn` never
+ * runs for a store that does not open, and a SQLite error from `fn` reads as "unreadable". An async
+ * `fn` fails to compile: the store closes before it settles.
+ */
+export function readStoreSync<T>(
+  root: string,
+  fn: (memory: MemoryReader) => T extends PromiseLike<unknown> ? never : T,
+): StoreRead<T> {
+  const opened = openMemory(memoryPath(root), "read");
+  if (opened.status !== "open") return { status: opened.status };
   try {
-    return await fn(opened.memory);
+    return { status: "open", value: fn(opened.memory) };
+  } catch (err) {
+    return unreadableOr(err);
   } finally {
     opened.memory.close();
   }
 }
 
+/** `readStoreSync` for an `fn` that may await. */
+export async function readStore<T>(
+  root: string,
+  fn: (memory: MemoryReader) => T | Promise<T>,
+): Promise<StoreRead<T>> {
+  const opened = openMemory(memoryPath(root), "read");
+  if (opened.status !== "open") return { status: opened.status };
+  try {
+    return { status: "open", value: await fn(opened.memory) };
+  } catch (err) {
+    return unreadableOr(err);
+  } finally {
+    opened.memory.close();
+  }
+}
+
+/** The store's status, "open" only when it answers a query. */
+export function storeStatus(root: string): StoreStatus {
+  return readStoreSync(root, (memory) => memory.recent(1)).status;
+}
+
+/** The store's `user_version`, newer or older than this code's; null when there is no store or it cannot be read. */
+export function storeVersion(root: string): number | null {
+  const mod = process.getBuiltinModule("node:sqlite") as typeof sqlite | undefined;
+  if (!mod) return null;
+  let db: sqlite.DatabaseSync | null = null;
+  try {
+    db = openForRead(mod, memoryPath(root));
+    return db === null ? null : userVersion(db);
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+/** The project's store opened to write, created or migrated first; the caller closes it. */
+export function openStoreForWrite(root: string): MemoryWrite {
+  return openMemory(memoryPath(root), "write");
+}
+
 /** Brings an existing store to the current schema (snapshotting a version-n store first); never creates a store. */
-export function migrateStore(storeFile: string): StoreMigration {
+export function migrateStore(root: string): StoreMigration {
+  const storeFile = memoryPath(root);
   if (!fs.existsSync(storeFile)) return { status: "absent" };
   const opened = openMemory(storeFile, "write");
   switch (opened.status) {
@@ -288,12 +357,6 @@ export function migrateStore(storeFile: string): StoreMigration {
   }
 }
 
-export function memoryStatus(file: string): MemoryRead["status"] {
-  const result = openMemory(file, "read");
-  if (result.status === "open") result.memory.close();
-  return result.status;
-}
-
 /** A restore retries a locked store every RESTORE_RETRY_MS for RESTORE_WAIT_MS. */
 const RESTORE_WAIT_MS = 10_000;
 const RESTORE_RETRY_MS = 100;
@@ -311,20 +374,23 @@ function snapshotProblem(src: sqlite.DatabaseSync): string | null {
 }
 
 /**
- * Copies `snapshotFile` over `storeFile`, first saving the current store as a daily snapshot.
+ * Copies `snapshotFile` over the store of the project at `root`, first saving the current store as a daily snapshot.
  * savedAs: where the previous store went, null when there was none.
  */
 export async function restoreMemory(
-  storeFile: string,
+  root: string,
   snapshotFile: string,
 ): Promise<
   { status: "restored"; savedAs: string | null } | { status: "invalid" | "busy"; detail: string }
 > {
+  const storeFile = memoryPath(root);
   const mod = process.getBuiltinModule("node:sqlite") as typeof sqlite | undefined;
   if (!mod) throw new Error("node:sqlite is unavailable");
   let src: sqlite.DatabaseSync;
   try {
-    src = new mod.DatabaseSync(snapshotFile, { readOnly: true });
+    const opened = openForRead(mod, snapshotFile);
+    if (opened === null) return { status: "invalid", detail: "unable to open database file" };
+    src = opened;
   } catch (err) {
     return { status: "invalid", detail: errorMessage(err) };
   }
@@ -360,6 +426,15 @@ export function formatLine(line: ObservationLine): string {
   return `#${line.id} ${localDate(line.createdAtMs)} ${line.type} ${line.stale ? "[stale] " : ""}${line.title}`;
 }
 
+const HANDLE = /^(?:(?<project>[A-Za-z0-9._-]+)?#)?(?<id>\d+)$/;
+
+/** The one parser of a row handle: `209` and `#209` name the current project (`""`), `<name>#209` names `<name>`; else null. */
+export function parseHandle(text: string): { project: string; id: number } | null {
+  const m = HANDLE.exec(text);
+  if (!m?.groups) return null;
+  return { project: m.groups.project ?? "", id: Number(m.groups.id) };
+}
+
 /** `YYYY-MM-DD` of an epoch time in the local zone. */
 export function localDate(ms: number): string {
   const d = new Date(ms);
@@ -383,6 +458,9 @@ function createMemory(db: sqlite.DatabaseSync, file: string): Memory {
     recent: (limit) => queries.recent(db, limit),
     latestNextSteps: () => queries.latestNextSteps(db),
     fileHistory: (relPath, limit) => queries.fileHistory(db, relPath, limit),
+    contentHashes: (ids) => queries.contentHashes(db, ids),
+    links: () => queries.links(db),
+    pairedPaths: (relPath, limit) => queries.pairedPaths(db, relPath, limit),
     stats: (model, sinceMs) => queries.stats(db, model, sinceMs),
     pending: (limit) => queries.pending(db, limit),
     proposalRows: (q) => queries.proposalRows(db, q),

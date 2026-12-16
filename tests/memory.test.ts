@@ -5,15 +5,24 @@ import * as path from "node:path";
 import {
   formatLine,
   MEMORY_FILE,
-  memoryStatus,
   openMemory,
+  openStoreForWrite,
+  readStore,
+  readStoreSync,
+  storeStatus,
+  storeVersion,
   type DigestInput,
   type Memory,
+  type MemoryReader,
   type NewObservation,
   type Position,
   type SearchQuery,
 } from "../src/hooks/lib/memory.ts";
+import { SCHEMA_VERSION } from "../src/hooks/lib/memory-schema.ts";
+import type { StoreStatus } from "../src/hooks/lib/wire.ts";
 import { V1_DDL } from "./fixtures/schema-v1.ts";
+import { plantMemory, seedMemory } from "./helpers.ts";
+import { workspace } from "./workspace.ts";
 
 const open: { close(): void }[] = [];
 
@@ -33,7 +42,7 @@ function writable(file = tmpFile()): Memory {
 }
 
 function obs(over: Partial<NewObservation> & { title: string; narrative: string }): NewObservation {
-  return { type: "discovery", facts: [], filesRead: [], filesModified: [], ...over };
+  return { type: "discovery", facts: [], filesRead: [], filesModified: [], refs: [], ...over };
 }
 
 function digest(
@@ -52,6 +61,8 @@ function digest(
     observations: [],
     proposals: [],
     stale: [],
+    origin: null,
+    links: [],
     ...over,
   };
 }
@@ -78,13 +89,11 @@ describe("openMemory", () => {
     const r = openMemory(file, "read");
     expect(r.status).toBe("open");
     if (r.status === "open") r.memory.close();
-    expect(memoryStatus(file)).toBe("open");
   });
 
   test("a missing path reads as missing and is not created", () => {
     const file = tmpFile();
     expect(openMemory(file, "read").status).toBe("missing");
-    expect(memoryStatus(file)).toBe("missing");
     expect(fs.existsSync(file)).toBe(false);
   });
 
@@ -101,7 +110,6 @@ describe("openMemory", () => {
     fs.writeFileSync(file, "this is not a database, just some text bytes\n".repeat(50));
     expect(openMemory(file, "read").status).toBe("unreadable");
     expect(openMemory(file, "write").status).toBe("unreadable");
-    expect(memoryStatus(file)).toBe("unreadable");
   });
 
   test("a database from a later schema version is newer in both modes", () => {
@@ -109,7 +117,7 @@ describe("openMemory", () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const sqlite = process.getBuiltinModule("node:sqlite");
     const raw = new sqlite.DatabaseSync(file);
-    raw.exec("PRAGMA user_version=3");
+    raw.exec(`PRAGMA user_version=${SCHEMA_VERSION + 1}`);
     raw.close();
     expect(openMemory(file, "read").status).toBe("newer");
     expect(openMemory(file, "write").status).toBe("newer");
@@ -150,6 +158,211 @@ describe("openMemory", () => {
       process.getBuiltinModule = original;
     }
   });
+});
+
+describe("store by root", () => {
+  /** A root whose store holds the one observation `Root fact`. */
+  function openRoot(): string {
+    const root = path.dirname(path.dirname(tmpFile()));
+    const w = openStoreForWrite(root);
+    if (w.status !== "open") throw new Error(`expected open, got ${w.status}`);
+    try {
+      w.memory.appendDigest(
+        digest(
+          "root",
+          null,
+          { uuid: "u1", timestamp: "2026-01-01T00:00:00.000Z" },
+          { observations: [obs({ title: "Root fact", narrative: "n" })] },
+        ),
+      );
+    } finally {
+      w.memory.close();
+    }
+    return root;
+  }
+
+  const emptyRoot = () => path.dirname(path.dirname(tmpFile()));
+
+  function plantedRoot(state: "newer" | "unreadable" | "broken"): string {
+    const root = emptyRoot();
+    plantMemory(root, state);
+    return root;
+  }
+
+  test("read journey", async () => {
+    const root = openRoot();
+    const zeroByte = emptyRoot();
+    fs.mkdirSync(path.join(zeroByte, ".crank"));
+    fs.writeFileSync(path.join(zeroByte, ".crank", MEMORY_FILE), "");
+    const rows: [string, StoreStatus][] = [
+      [root, "open"],
+      [emptyRoot(), "missing"],
+      [zeroByte, "missing"],
+      [plantedRoot("unreadable"), "unreadable"],
+      [plantedRoot("newer"), "newer"],
+      [path.dirname(path.dirname(v1File())), "older"],
+    ];
+    const statusesOf = async (r: string) => {
+      let calls = 0;
+      const fn = () => {
+        calls++;
+        return null;
+      };
+      return {
+        sync: readStoreSync(r, fn).status,
+        async: (await readStore(r, fn)).status,
+        status: storeStatus(r),
+        calls,
+      };
+    };
+    for (const [r, status] of rows) {
+      expect(await statusesOf(r)).toEqual({
+        sync: status,
+        async: status,
+        status,
+        calls: status === "open" ? 2 : 0,
+      });
+    }
+    // A store that opens and then fails its queries reads as unreadable.
+    const broken = plantedRoot("broken");
+    expect(readStoreSync(broken, (m) => m.recent(1))).toEqual({ status: "unreadable" });
+    expect(await readStore(broken, (m) => m.recent(1))).toEqual({ status: "unreadable" });
+    expect(storeStatus(broken)).toBe("unreadable");
+    const bug = () => {
+      throw new Error("bug in fn");
+    };
+    expect(() => readStoreSync(root, bug)).toThrow("bug in fn");
+    await expect(readStore(root, bug)).rejects.toThrow("bug in fn");
+
+    const original = process.getBuiltinModule;
+    process.getBuiltinModule = () => undefined;
+    try {
+      expect(await statusesOf(root)).toEqual({
+        sync: "unreadable",
+        async: "unreadable",
+        status: "unreadable",
+        calls: 0,
+      });
+    } finally {
+      process.getBuiltinModule = original;
+    }
+
+    const store = path.join(root, ".crank", MEMORY_FILE);
+    const noSidecars = () =>
+      expect([fs.existsSync(`${store}-wal`), fs.existsSync(`${store}-shm`)]).toEqual([
+        false,
+        false,
+      ]);
+    const titles = (m: MemoryReader) => m.recent(5).map((l) => l.title);
+    expect(readStoreSync(root, titles)).toEqual({ status: "open", value: ["Root fact"] });
+    noSidecars();
+    expect(await readStore(root, async (m) => titles(m))).toEqual({
+      status: "open",
+      value: ["Root fact"],
+    });
+    noSidecars();
+    storeStatus(root);
+    noSidecars();
+
+    // An installed project before its first digest has .crank/ and no store.
+    const missing = emptyRoot();
+    const installed = emptyRoot();
+    fs.mkdirSync(path.join(installed, ".crank"));
+    for (const r of [missing, installed]) {
+      readStoreSync(r, () => null);
+      await readStore(r, () => null);
+      storeStatus(r);
+      expect(storeVersion(r)).toBeNull();
+    }
+    expect(fs.existsSync(path.join(missing, ".crank"))).toBe(false);
+    expect(fs.readdirSync(path.join(installed, ".crank"))).toEqual([]);
+
+    // storeVersion reads any version, even from a WAL store closed with no -shm.
+    const newer = plantedRoot("newer");
+    expect(fs.existsSync(path.join(newer, ".crank", `${MEMORY_FILE}-shm`))).toBe(false);
+    expect(storeVersion(newer)).toBe(SCHEMA_VERSION + 1);
+    expect(storeVersion(plantedRoot("unreadable"))).toBeNull();
+    expect(storeVersion(root)).toBe(SCHEMA_VERSION);
+
+    const boom = new Error("boom");
+    const saved: MemoryReader[] = [];
+    const throwing = (m: MemoryReader): null => {
+      saved.push(m);
+      throw boom;
+    };
+    let thrown: unknown;
+    try {
+      readStoreSync(root, throwing);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBe(boom);
+    await expect(readStore(root, throwing)).rejects.toBe(boom);
+    expect(saved).toHaveLength(2);
+    for (const m of saved) expect(() => m.recent(1)).toThrow("database is not open");
+    noSidecars();
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = readStore(root, async (m) => {
+      await gate;
+      return m.recent(5).length;
+    });
+    expect(await readStore(root, (m) => m.recent(5).length)).toEqual({ status: "open", value: 1 });
+    release();
+    expect(await first).toEqual({ status: "open", value: 1 });
+  });
+
+  test("openStoreForWrite", () => {
+    const fresh = emptyRoot();
+    const created = openStoreForWrite(fresh);
+    expect(created.status === "open" && created.migratedFrom).toBe(0);
+    if (created.status === "open") created.memory.close();
+    expect(fs.existsSync(path.join(fresh, ".crank", MEMORY_FILE))).toBe(true);
+    expect(openStoreForWrite(plantedRoot("newer"))).toEqual({ status: "newer" });
+    expect(openStoreForWrite(plantedRoot("unreadable"))).toEqual({ status: "unreadable" });
+
+    const older = path.dirname(path.dirname(v1File()));
+    const backups = path.join(older, ".crank/backups");
+    fs.mkdirSync(backups);
+    fs.chmodSync(backups, 0o555);
+    try {
+      const unmigrated = openStoreForWrite(older);
+      expect(unmigrated.status).toBe("unmigrated");
+      expect(unmigrated.status === "unmigrated" && typeof unmigrated.detail).toBe("string");
+      expect(storeStatus(older)).toBe("older");
+    } finally {
+      fs.chmodSync(backups, 0o755);
+    }
+  });
+
+  test("worktree mapping", async () => {
+    const ws = workspace();
+    seedMemory(ws.payments, [{ title: "Payments fact" }]);
+    const titles = (m: MemoryReader) => m.recent(5).map((l) => l.title);
+    expect(readStoreSync(ws.worktree, titles)).toEqual({
+      status: "open",
+      value: ["Payments fact"],
+    });
+    expect(await readStore(ws.worktree, titles)).toEqual({
+      status: "open",
+      value: ["Payments fact"],
+    });
+    const w = openStoreForWrite(ws.worktree);
+    expect(w.status === "open" && w.migratedFrom).toBeNull();
+    if (w.status === "open") w.memory.close();
+    expect(storeStatus(ws.worktree)).toBe("open");
+    expect(storeVersion(ws.worktree)).toBe(SCHEMA_VERSION);
+    expect(fs.existsSync(path.join(ws.worktree, ".crank"))).toBe(false);
+  });
+
+  // Never called: it holds the compile-time check that readStoreSync refuses an async reader.
+  function asyncReaderDoesNotCompile(): void {
+    // @ts-expect-error an async reader would outlive the store
+    readStoreSync("", async (m) => m.recent(1));
+  }
 });
 
 describe("appendDigest", () => {
@@ -277,6 +490,121 @@ describe("appendDigest", () => {
       ),
     ).toBe("appended");
     expect(memory.recent(50).length).toBe(2);
+  });
+});
+
+describe("refs and links", () => {
+  const P1 = { uuid: "u-1", timestamp: "2026-11-02T10:00:00.123Z" };
+  const P2 = { uuid: "u-2", timestamp: "2026-11-02T10:05:00.456Z" };
+
+  test("refs pair a file with other projects' files, newest first", () => {
+    const memory = writable();
+    memory.appendDigest(
+      digest("s", null, P1, {
+        observations: [
+          obs({
+            title: "Pay call",
+            narrative: "a calls pay",
+            filesRead: ["src/a.ts"],
+            refs: [{ project: "payments-api", path: "src/pay.ts", kind: "read" }],
+          }),
+        ],
+      }),
+    );
+    Bun.sleepSync(2);
+    memory.appendDigest(
+      digest("s", P1, P2, {
+        observations: [
+          obs({
+            title: "Store call",
+            narrative: "a calls b",
+            filesModified: ["src/a.ts"],
+            refs: [{ project: "storefront", path: "src/b.ts", kind: "modified" }],
+          }),
+          obs({
+            title: "pay call",
+            narrative: "A calls pay",
+            filesRead: ["src/a.ts"],
+            refs: [{ project: "zzz-dup", path: "src/dup.ts", kind: "read" }],
+          }),
+        ],
+      }),
+    );
+    const paired = [
+      { project: "storefront", path: "src/b.ts" },
+      { project: "payments-api", path: "src/pay.ts" },
+    ];
+    expect(memory.pairedPaths("src/a.ts", 3)).toEqual(paired);
+    expect(memory.pairedPaths("src/a.ts", 1)).toEqual([paired[0]!]);
+    expect(memory.pairedPaths("src/none.ts", 3)).toEqual([]);
+  });
+
+  test("links are the stored links plus the ref projects", () => {
+    const memory = writable();
+    expect(memory.links()).toEqual([]);
+    memory.appendDigest(digest("s", null, P1, { links: ["storefront"] }));
+    memory.appendDigest(
+      digest("s", P1, P2, {
+        links: ["storefront"],
+        observations: [
+          obs({
+            title: "Pay call",
+            narrative: "a calls pay",
+            refs: [{ project: "payments-api", path: "src/pay.ts", kind: "read" }],
+          }),
+        ],
+      }),
+    );
+    expect(memory.links()).toEqual(["payments-api", "storefront"]);
+  });
+
+  test("share rows are never the latest summary", () => {
+    const memory = writable();
+    const summary = (next_steps: string) => ({
+      request: "r",
+      investigated: "i",
+      learned: "l",
+      completed: "c",
+      next_steps,
+    });
+    expect(
+      memory.appendDigest(digest("s", null, P1, { origin: null, summary: summary("Ship it") })),
+    ).toBe("appended");
+    expect(
+      memory.appendDigest(
+        digest("s", P1, P2, { origin: "H", costUsd: 0, summary: summary("Share row") }),
+      ),
+    ).toBe("appended");
+    expect(memory.latestNextSteps()).toBe("Ship it");
+    expect(memory.latestSummary("s")!.next_steps).toBe("Ship it");
+    expect(
+      memory
+        .activity(0)
+        .digests.map((d) => d.costUsd)
+        .sort(),
+    ).toEqual([0, 0.01]);
+  });
+
+  test("the daily pass deletes an expired observation's refs", () => {
+    const DAY_MS = 24 * 3_600_000;
+    const memory = writable();
+    memory.appendDigest(
+      digest("s", null, P1, {
+        observations: [
+          obs({
+            title: "Pay call",
+            narrative: "a calls pay",
+            filesRead: ["src/a.ts"],
+            refs: [{ project: "payments-api", path: "src/pay.ts", kind: "read" }],
+          }),
+        ],
+      }),
+    );
+    const id = memory.recent(1)[0]!.id;
+    memory.appendDigest(digest("s", P1, P2, { stale: [{ id, reason: "gone" }] }));
+    const t = memory.get([id])[0]!.staleFlag!.atMs;
+    expect(memory.maintain(t + 91 * DAY_MS)?.deleted).toBe(1);
+    expect(memory.pairedPaths("src/a.ts", 3)).toEqual([]);
   });
 });
 
@@ -443,11 +771,11 @@ describe("consolidation work", () => {
       limit: 5,
       type: null,
       sinceMs: null,
-      file: null,
+      files: null,
       stale: false,
       related: { seeds: [], neighbours: [] },
     };
-    expect(memory.search(query).map((hit) => hit.id)).toEqual([s2]);
+    expect(memory.search(query).map((hit) => hit.line.id)).toEqual([s2]);
     expect(work.lastOkStartMs).toBe(t);
     expect(work.lastStartMs).toBe(t);
   });
@@ -705,7 +1033,7 @@ describe("search", () => {
       limit: 10,
       type: null,
       sinceMs: null,
-      file: null,
+      files: null,
       stale: false,
       related: { seeds: [], neighbours: [] },
       ...over,
@@ -713,7 +1041,7 @@ describe("search", () => {
   }
 
   const vec = (...values: number[]) => new Float32Array(values);
-  const ids = (hits: { id: number }[]) => hits.map((h) => h.id);
+  const ids = (hits: { line: { id: number } }[]) => hits.map((h) => h.line.id);
 
   function abc(memory: Memory) {
     const [a, b, c] = seed(memory, [
@@ -736,7 +1064,7 @@ describe("search", () => {
       query({ text: "zebra", vector: { model: "m1", values: vec(1, 0, 0) } }),
     );
     expect(ids(hits)).toEqual([b, a, c]);
-    expect(hits[0]).toEqual(memory.recent(10).find((r) => r.id === b)!);
+    expect(hits[0]!.line).toEqual(memory.recent(10).find((r) => r.id === b)!);
   });
 
   test("an equal fused score goes to the newest row", () => {
@@ -807,13 +1135,24 @@ describe("search", () => {
     expect(hybrid({ type: "bugfix" })).toEqual([r1, r3].sort());
     expect(hybrid({ type: "feature" })).toEqual([r2]);
     expect(hybrid({ sinceMs: t2 })).toEqual([r2, r3].sort());
-    expect(hybrid({ file: "src/b.ts" })).toEqual([r2, r3].sort());
-    expect(hybrid({ file: "src/a.ts" })).toEqual([r1]);
+    expect(hybrid({ files: ["src/b.ts"] })).toEqual([r2, r3].sort());
+    expect(hybrid({ files: ["src/a.ts"] })).toEqual([r1]);
     expect(hybrid({ limit: 2 }).length).toBe(2);
     expect(ids(memory.search(query({ text: "kiwi", type: "feature" })))).toEqual([r2]);
   });
 
-  test("a graph list of rows linked to seed files, then neighbour files, fuses with the others", () => {
+  test("a file filter matches a row on any of its files", () => {
+    const memory = writable();
+    const [a, b] = seed(memory, [
+      obs({ title: "mango one", narrative: "first", filesRead: ["src/a.ts"] }),
+      obs({ title: "mango two", narrative: "second", filesModified: ["src/b.ts"] }),
+      obs({ title: "mango three", narrative: "third", filesRead: ["src/c.ts"] }),
+    ]) as [number, number, number];
+    const found = ids(memory.search(query({ text: "mango", files: ["src/a.ts", "src/b.ts"] })));
+    expect(found.sort()).toEqual([a, b].sort());
+  });
+
+  test("a graph list of rows linked to seed and neighbour files fuses with the others", () => {
     const memory = writable();
     const [k1, g1, g2, g3] = seed(memory, [
       obs({ title: "walrus tusk", narrative: "plain" }),
@@ -826,18 +1165,30 @@ describe("search", () => {
       obs({ title: "near row", narrative: "plain", filesRead: ["src/near.ts"] }),
       obs({ title: "both row", narrative: "plain", filesRead: ["src/seed.ts", "src/near.ts"] }),
     ]) as [number, number, number, number];
-    const R = { seeds: ["src/seed.ts"], neighbours: ["src/near.ts"] };
+    const R = { seeds: ["src/seed.ts"], neighbours: [{ path: "src/near.ts", weight: 0.5 }] };
     const found = (over: Partial<SearchQuery> & { text: string }) =>
       ids(memory.search(query(over)));
     expect(found({ text: "walrus", related: R })).toEqual([k1, g3, g1, g2]);
     expect(found({ text: "walrus zzzz", related: R })).toEqual([k1, g3, g1, g2]);
     expect(found({ text: "walrus", related: R, type: "discovery" })).toEqual([k1, g3, g2]);
-    expect(found({ text: "walrus", related: R, file: "src/near.ts" })).toEqual([g3, g2]);
+    expect(found({ text: "walrus", related: R, files: ["src/near.ts"] })).toEqual([g3, g2]);
     expect(found({ text: "walrus" })).toEqual([k1]);
     memory.putVectors("m1", [{ id: g1, vector: vec(1, 0, 0) }]);
     const near = { model: "m1", values: vec(1, 0, 0) };
     expect(found({ text: "walrus", vector: near, related: R })).toEqual([g1, k1, g3, g2]);
     expect(found({ text: "walrus zzzz", vector: near, related: R })).toEqual([g1, g3, g2]);
+  });
+
+  test("a file splits its weight over its rows, so a widely linked file counts little toward each", () => {
+    const memory = writable();
+    const [lone, w1, w2, w3] = seed(memory, [
+      obs({ title: "lone row", narrative: "plain", filesRead: ["src/rare.ts"] }),
+      obs({ title: "wide one", narrative: "plain", filesRead: ["src/wide.ts"] }),
+      obs({ title: "wide two", narrative: "plain", filesModified: ["src/wide.ts"] }),
+      obs({ title: "wide three", narrative: "plain", filesRead: ["src/wide.ts"] }),
+    ]) as [number, number, number, number];
+    const related = { seeds: ["src/wide.ts"], neighbours: [{ path: "src/rare.ts", weight: 0.5 }] };
+    expect(ids(memory.search(query({ text: "nomatch", related })))).toEqual([lone, w3, w2, w1]);
   });
 
   test("the graph list honours since and stale", async () => {
@@ -900,5 +1251,75 @@ describe("search", () => {
       obs({ title: "beta two", narrative: "n" }),
     ]) as [number, number, number];
     expect(ids(memory.search(query({ text: "beta" })))).toEqual([strong, newer, older]);
+  });
+
+  test("a hybrid query with no AND match keeps observations that match at least two content terms", async () => {
+    const memory = writable();
+    const [v, w, r, x, y, b, z] = seed(memory, [
+      obs({ title: "anchor row", narrative: "plain" }),
+      obs({ title: "walrus tusk", narrative: "plain" }),
+      obs({ title: "harbor retry", narrative: "plain" }),
+      obs({ title: "ivory comb", narrative: "carved" }),
+      obs({ title: "ivory comb", narrative: "plain" }),
+      obs({ type: "bugfix", title: "narwhal horn", narrative: "plain", filesRead: ["src/b.ts"] }),
+      obs({ title: "narwhal horn", narrative: "stale" }),
+    ]) as [number, number, number, number, number, number, number];
+    memory.appendDigest(digest("flag-z", null, P, { stale: [{ id: z, reason: "gone" }] }));
+    memory.putVectors("m1", [{ id: v, vector: vec(1, 0, 0) }]);
+    const hybrid = (text: string, over: Partial<SearchQuery> = {}) =>
+      ids(memory.search(query({ text, vector: { model: "m1", values: vec(1, 0, 0) }, ...over })));
+    expect(hybrid("walrus tusk zzzz")).toEqual([w, v]);
+    expect(hybrid("ivory comb carved")).toEqual([x, v]);
+    expect(hybrid("ivory comb carved zzzz")).toEqual([x, v, y]);
+    expect(hybrid("walrus zzzz")).toEqual([v]);
+    expect(hybrid("retry retries zzzz")).toEqual([r, v]);
+    expect(hybrid("the walrus")).toEqual([w, v]);
+    expect(hybrid("The? walrus")).toEqual([w, v]);
+    expect(hybrid("the -- walrus")).toEqual([w, v]);
+    expect(hybrid("Walrus walrus, zzzz")).toEqual([v]);
+    expect(hybrid("éwalrus walrus tusk")).toEqual([v]);
+    expect(hybrid("(walrus) tusk? zzzz")).toEqual([w, v]);
+    expect(hybrid("the of and")).toEqual([v]);
+    expect(hybrid("narwhal horn zzzz")).toEqual([b, v]);
+    expect(hybrid("narwhal horn zzzz", { type: "discovery" })).toEqual([v]);
+    expect(hybrid("narwhal horn zzzz", { files: ["src/b.ts"], stale: true })).toEqual([b]);
+    expect(hybrid("narwhal horn zzzz", { stale: true })).toEqual([z, v, b]);
+
+    await sleep(2);
+    const t2 = Date.now();
+    const [n] = seed(memory, [obs({ title: "newer anchor", narrative: "plain" })]) as [number];
+    memory.putVectors("m1", [{ id: n, vector: vec(0, 1, 0) }]);
+    expect(
+      ids(
+        memory.search(
+          query({ text: "walrus tusk zzzz", vector: { model: "m1", values: vec(0, 1, 0) } }),
+        ),
+      ),
+    ).toEqual([n, w, v]);
+    expect(hybrid("walrus tusk zzzz", { sinceMs: t2 })).toEqual([n]);
+
+    seed(
+      memory,
+      Array.from({ length: 55 }, (_, i) => obs({ title: `bulk pair ${i}`, narrative: "plain" })),
+    );
+    expect(hybrid("bulk pair zzzz", { limit: 100 }).length).toBe(52);
+  });
+
+  test("a hybrid partial match counts only the first 32 content terms", () => {
+    const memory = writable();
+    const [v, c] = seed(memory, [
+      obs({ title: "anchor row", narrative: "plain" }),
+      obs({ title: "omega kiwi", narrative: "plain" }),
+    ]) as [number, number];
+    memory.putVectors("m1", [{ id: v, vector: vec(1, 0, 0) }]);
+    const hybrid = (text: string) =>
+      ids(memory.search(query({ text, vector: { model: "m1", values: vec(1, 0, 0) } })));
+    const fill = (k: number) =>
+      Array.from({ length: k }, (_, i) => `f${String(i + 2).padStart(2, "0")}`).join(" ");
+    expect(hybrid(`kiwi ${fill(31)} omega`)).toEqual([v]);
+    expect(hybrid(`kiwi ${fill(30)} omega`)).toEqual([c, v]);
+    expect(hybrid(`the kiwi ${fill(30)} omega`)).toEqual([c, v]);
+    const words = Array.from({ length: 600 }, (_, i) => `g${String(i + 1).padStart(3, "0")}`);
+    expect(hybrid(words.join(" "))).toEqual([v]);
   });
 });

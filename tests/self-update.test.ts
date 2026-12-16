@@ -70,6 +70,19 @@ describe("self-update", () => {
     expect(versions(H)).toEqual(["1.0.0", "1.1.0"]);
   }, 30_000);
 
+  test("a recorded latest older than the new version is checked again", async () => {
+    const { H, env } = await setup();
+    const stale = { version: "1.0.0", tag: "v1.0.0", releasedAt: "2026-01-01T00:00:00.000Z" };
+    fs.writeFileSync(
+      path.join(H, "update.json"),
+      JSON.stringify({ latest: stale, checkedAtMs: 1 }),
+    );
+    expect(runInstalled(H, tempDir("crank-cwd-"), ["self-update"], env).status).toBe(0);
+    const state = JSON.parse(fs.readFileSync(path.join(H, "update.json"), "utf-8"));
+    expect(state.latest.version).toBe("1.1.0");
+    expect(state.checkedAtMs).toBeGreaterThan(1);
+  }, 30_000);
+
   test("a third version prunes the oldest", async () => {
     const { H, env } = await setup();
     expect(runInstalled(H, tempDir("crank-cwd-"), ["self-update"], env).status).toBe(0);
@@ -90,6 +103,28 @@ describe("self-update", () => {
     expect(result.status).toBe(0);
     expect(versions(H3)).toEqual(["1.0.0", "1.1.0", "1.2.0"]);
   }, 30_000);
+
+  test("pruning keeps the version a live dashboard runs", async () => {
+    for (const [pid, kept] of [
+      [process.pid, ["1.0.0", "1.1.0", "1.2.0"]],
+      [99999999, ["1.1.0", "1.2.0"]],
+    ] as const) {
+      const { H: H3, env } = await setup();
+      expect(runInstalled(H3, tempDir("crank-cwd-"), ["self-update"], env).status).toBe(0);
+      fs.writeFileSync(
+        path.join(H3, "dashboard.json"),
+        JSON.stringify({ token: "0".repeat(64), pid, version: "1.0.0" }),
+      );
+      const result = runInstalled(
+        H3,
+        tempDir("crank-cwd-"),
+        ["self-update", "--to", "v1.2.0"],
+        env,
+      );
+      expect(result.status).toBe(0);
+      expect([pid, versions(H3)]).toEqual([pid, [...kept]]);
+    }
+  }, 60_000);
 
   test("a checksum mismatch changes nothing", async () => {
     const { H, R, env } = await setup();
@@ -170,6 +205,15 @@ describe("rollback", () => {
     expect(current(H)).toBe("versions/1.1.0");
   }, 60_000);
 
+  test("a previous version that does not prepare refuses and keeps current", async () => {
+    const { H, env } = await updated();
+    fs.rmSync(path.join(H, "versions/1.0.0/dashboard/dist/.crank-version"));
+    const result = runInstalled(H, tempDir("crank-cwd-"), ["rollback"], env);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("could not install 1.0.0");
+    expect(current(H)).toBe("versions/1.1.0");
+  }, 60_000);
+
   test("a store that does not open does not block", async () => {
     const { H, P, env } = await updated();
     plantMemory(P, "unreadable");
@@ -241,6 +285,33 @@ async function checkSetup() {
 }
 
 describe("self-update --check", () => {
+  // crank-mem-eval (Codex security review on its PR #8): bun would load the cwd's .env, letting a
+  // checkout choose where self-update downloads code from. The launcher runs bun with
+  // --env-file=/dev/null.
+  test("a .env in the working directory cannot set the release origin", () => {
+    const H = makeModelHome();
+    makeInstalledCopy(H, "1.0.0");
+    const cwd = tempDir("crank-cwd-");
+    fs.writeFileSync(path.join(cwd, ".env"), "CRANK_RELEASE_URL=http://127.0.0.1:9/hostile\n");
+    const proxy = "http://127.0.0.1:9";
+    const env: Record<string, string> = {
+      HTTPS_PROXY: proxy,
+      https_proxy: proxy,
+      NO_PROXY: "",
+      no_proxy: "",
+    };
+    const saved = process.env.CRANK_RELEASE_URL;
+    delete process.env.CRANK_RELEASE_URL;
+    try {
+      const result = runInstalled(H, cwd, ["self-update", "--check"], env);
+      expect(result.status).toBe(1);
+      expect(result.stderr).not.toContain("hostile");
+      expect(result.stderr).toContain("/releases/latest/download/release.json");
+    } finally {
+      if (saved !== undefined) process.env.CRANK_RELEASE_URL = saved;
+    }
+  }, 30_000);
+
   test("always fetches, records, and reports", async () => {
     const { H, server, env } = await checkSetup();
     const result = runInstalled(H, tempDir("crank-cwd-"), ["self-update", "--check"], env);
@@ -283,36 +354,8 @@ describe("self-update --check", () => {
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "https://github.com/eraevous/crank-mem-eval/releases/latest/download/release.json",
+      "https://github.com/ChrisLiva/crank-mem/releases/latest/download/release.json",
     );
-  }, 30_000);
-
-  // crank-mem-eval (Codex security review on PR #8): bun would load the cwd's .env, letting a checkout
-  // choose where self-update downloads code from. The launcher runs bun with --no-env-file.
-  test("a .env in the working directory cannot set the release origin", () => {
-    const H = makeModelHome();
-    makeInstalledCopy(H, "1.0.0");
-    const cwd = tempDir("crank-cwd-");
-    fs.writeFileSync(path.join(cwd, ".env"), "CRANK_RELEASE_URL=http://127.0.0.1:9/hostile\n");
-    const proxy = "http://127.0.0.1:9";
-    const env: Record<string, string> = {
-      HTTPS_PROXY: proxy,
-      https_proxy: proxy,
-      NO_PROXY: "",
-      no_proxy: "",
-    };
-    const saved = process.env.CRANK_RELEASE_URL;
-    delete process.env.CRANK_RELEASE_URL;
-    try {
-      const result = runInstalled(H, cwd, ["self-update", "--check"], env);
-      expect(result.status).toBe(1);
-      expect(result.stderr).not.toContain("hostile");
-      expect(result.stderr).toContain(
-        "https://github.com/eraevous/crank-mem-eval/releases/latest/download/release.json",
-      );
-    } finally {
-      if (saved !== undefined) process.env.CRANK_RELEASE_URL = saved;
-    }
   }, 30_000);
 
   test("--auto and --check-daily write settings and change nothing else", async () => {

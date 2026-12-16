@@ -1,21 +1,26 @@
-import { describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
+  ALLOW_RULES,
   makeCrankHome,
   makeProject,
   runCli,
   runHook,
   setMtime,
   snapshot,
+  stopDigests,
   type CliRun,
 } from "./helpers.ts";
 import { claudeSessionStart, claudeStop, codexApplyPatch } from "./fixtures/payloads.ts";
 
 // Smoke: init into a temp project, check the wiring, uninstall, then expect a
 // byte-identical restore and no crank residue.
+
+// A daemon that init or upgrade starts would parse code.db while a test uninstalls and compares trees.
+beforeAll(() => stopDigests(process.env.CRANK_HOME!));
 
 function cli(cwd: string, codexHome: string, ...args: string[]): CliRun {
   return runCli(cwd, args, { CODEX_HOME: codexHome });
@@ -61,123 +66,6 @@ function manifestOriginals(root: string): string[] {
   return manifest.entries.map((e: { original: string }) => e.original);
 }
 
-/** The project's files outside .git and .crank, leaving out a package-manager cache some sandboxes put in cwd. */
-function projectFiles(root: string): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(snapshot(root)).filter(([rel]) => !rel.startsWith(".bun/")),
-  );
-}
-
-/** Every file under .crank/, with its bytes. */
-function crankFiles(root: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  const walk = (dir: string): void => {
-    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, item.name);
-      if (item.isDirectory()) walk(full);
-      else out[path.relative(root, full)] = fs.readFileSync(full, "latin1");
-    }
-  };
-  walk(path.join(root, ".crank"));
-  return out;
-}
-
-// ── Safe re-runs: --plan, the journal, --resume, --rollback, --agents (aegis/safety-fixes) ──
-describe("init re-runs", () => {
-  /** An init that fails partway: the Claude settings file is a directory, so wiring it throws. */
-  function interrupted(): { root: string; codexHome: string } {
-    const p = makeProject({ ".claude/settings.json": '{"model":"opus"}\n' });
-    fs.mkdirSync(path.join(p.root, ".claude/settings.local.json"));
-    const r = cli(p.root, p.codexHome, "init", "--yes", "--codex", "skip");
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("crank-mem init --rollback");
-    expect(fs.existsSync(path.join(p.root, ".crank/install-journal.json"))).toBe(true);
-    return p;
-  }
-
-  test("--plan lists what init would change and writes nothing", () => {
-    const { root, codexHome } = makeProject();
-    const before = projectFiles(root);
-    const r = cli(
-      root,
-      codexHome,
-      "init",
-      "--yes",
-      "--plan",
-      "--git",
-      "ignore",
-      "--codex",
-      "merge",
-    );
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain("nothing written");
-    for (const f of [".claude/settings.local.json", ".codex/hooks.json", ".gitignore"])
-      expect(r.stdout).toContain(`  ${f}`);
-    expect(fs.existsSync(path.join(root, ".crank"))).toBe(false);
-    expect(projectFiles(root)).toEqual(before);
-  });
-
-  test("after an interrupted init, a plain re-run explains --resume and --rollback and changes nothing", () => {
-    const { root, codexHome } = interrupted();
-    const before = { tree: projectFiles(root), crank: crankFiles(root) };
-    const r = cli(root, codexHome, "init", "--yes", "--codex", "skip");
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("did not finish");
-    expect({ tree: projectFiles(root), crank: crankFiles(root) }).toEqual(before);
-    const doctor = cli(root, codexHome, "doctor");
-    expect(doctor.status).toBe(1);
-    expect(doctor.stdout).toMatch(/^ {2}FAIL {2}init/m);
-  });
-
-  test("--resume finishes an interrupted init once the cause is fixed", () => {
-    const { root, codexHome } = interrupted();
-    fs.rmdirSync(path.join(root, ".claude/settings.local.json"));
-    const r = cli(root, codexHome, "init", "--resume");
-    expect(r.status).toBe(0);
-    expect(fs.existsSync(path.join(root, ".crank/install-journal.json"))).toBe(false);
-    expect(cli(root, codexHome, "doctor").stdout).not.toContain("FAIL");
-    expect(ignored(root, ".crank/cerebrum.md")).toBe(true);
-  });
-
-  test("--rollback restores what the interrupted init changed and removes .crank/", () => {
-    const { root, codexHome } = interrupted();
-    fs.rmdirSync(path.join(root, ".claude/settings.local.json"));
-    const r = cli(root, codexHome, "init", "--rollback");
-    expect(r.status).toBe(0);
-    expect(fs.existsSync(path.join(root, ".crank"))).toBe(false);
-    expect(fs.readFileSync(path.join(root, ".claude/settings.json"), "utf-8")).toBe(
-      '{"model":"opus"}\n',
-    );
-    expect(fs.readFileSync(path.join(root, ".git/info/exclude"), "utf-8")).not.toContain(".crank/");
-  });
-
-  test("--agents codex wires Codex only and leaves .claude/ untouched, through upgrade too", () => {
-    const { root, codexHome } = makeProject();
-    const r = cli(root, codexHome, "init", "--yes", "--agents", "codex");
-    expect(r.status).toBe(0);
-    expect(fs.existsSync(path.join(root, ".claude"))).toBe(false);
-    expect(fs.existsSync(path.join(root, ".codex/hooks.json"))).toBe(true);
-    expect(cli(root, codexHome, "upgrade").status).toBe(0);
-    expect(fs.existsSync(path.join(root, ".claude"))).toBe(false);
-  });
-
-  test("--agents outside the agent registry exits 1, names the registry, writes nothing (ADR 0016)", () => {
-    const { root, codexHome } = makeProject();
-    const r = cli(root, codexHome, "init", "--yes", "--agents", "cursor");
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("invalid --agents cursor (expected: claude | codex | both)");
-    expect(fs.existsSync(path.join(root, ".crank"))).toBe(false);
-  });
-
-  test("--agents that contradicts --codex exits 1 before writing anything", () => {
-    const { root, codexHome } = makeProject();
-    const r = cli(root, codexHome, "init", "--yes", "--agents", "claude", "--codex", "merge");
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("contradicts");
-    expect(fs.existsSync(path.join(root, ".crank"))).toBe(false);
-  });
-});
-
 describe("init → uninstall round-trip", () => {
   test("default (exclude mode): wiring present, restore byte-identical, zero residue", () => {
     const { root, codexHome } = makeProject();
@@ -200,13 +88,7 @@ describe("init → uninstall round-trip", () => {
     expect(settings.hooks.SessionStart[0].hooks[0].command).toContain(
       ".crank/hooks/session-start.ts",
     );
-    expect(settings.permissions.allow).toEqual([
-      "Bash(crank-mem search *)",
-      "Bash(crank-mem timeline *)",
-      "Bash(crank-mem get *)",
-      "Bash(crank-mem outline *)",
-      "Bash(crank-mem unfold *)",
-    ]);
+    expect(settings.permissions.allow).toEqual(ALLOW_RULES);
     expect(settings.hooks.SessionEnd[0].hooks[0].command).toContain(".crank/hooks/session-end.ts");
     const fileHistory = settings.hooks.PostToolUse.find(
       (g: { matcher?: string }) => g.matcher === "Read|Bash",
@@ -221,17 +103,15 @@ describe("init → uninstall round-trip", () => {
     );
     expect(fs.readFileSync(path.join(root, ".git/info/exclude"), "utf-8")).toContain(".crank/");
     // data dir
-    expect(fs.existsSync(path.join(root, ".crank/anatomy-index.json"))).toBe(true);
+    expect(fs.existsSync(path.join(root, ".crank/code.db"))).toBe(true);
+    for (const retired of ["anatomy.md", "anatomy-index.json", "anatomy-index.lock"])
+      expect(fs.existsSync(path.join(root, ".crank", retired))).toBe(false);
     expect(fs.existsSync(path.join(root, ".crank/cerebrum.md"))).toBe(true);
     expect(fs.readFileSync(path.join(root, ".crank/cerebrum.md"), "utf-8")).toBe(
       "# Cerebrum\n\n## User Preferences\n\n## Memory\n",
     );
     expect(fs.existsSync(path.join(root, ".crank/journal.md"))).toBe(false);
     expect(fs.existsSync(path.join(root, ".crank/hooks/lib/scanner.ts"))).toBe(true);
-    const index = JSON.parse(
-      fs.readFileSync(path.join(root, ".crank/anatomy-index.json"), "utf-8"),
-    );
-    expect(index.meta.fileCount).toBeGreaterThanOrEqual(2);
 
     const un = cli(root, codexHome, "uninstall", "--yes", "--restore", "--delete-crank");
     expect(un.status).toBe(0);
@@ -246,13 +126,7 @@ describe("init → uninstall round-trip", () => {
     cli(root, codexHome, "init", "--yes", "--git", "commit", "--codex", "skip");
     expect(fs.existsSync(path.join(root, ".claude/settings.local.json"))).toBe(false);
     const shared = JSON.parse(fs.readFileSync(path.join(root, ".claude/settings.json"), "utf-8"));
-    expect(shared.permissions.allow).toEqual([
-      "Bash(crank-mem search *)",
-      "Bash(crank-mem timeline *)",
-      "Bash(crank-mem get *)",
-      "Bash(crank-mem outline *)",
-      "Bash(crank-mem unfold *)",
-    ]);
+    expect(shared.permissions.allow).toEqual(ALLOW_RULES);
     for (const rel of [
       ".crank/cerebrum.md",
       ".crank/cerebrum-archive.md",
@@ -266,7 +140,11 @@ describe("init → uninstall round-trip", () => {
       ".crank/backups/x/manifest.json",
       ".crank/backups/cerebrum/c.md",
       ".crank/debug.log",
+      ".crank/anatomy.md",
+      ".crank/anatomy-index.json",
       ".crank/anatomy-index.lock",
+      ".crank/code.db",
+      ".crank/repair.lock",
       ".crank/cerebrum-dedup.json",
       ".crank/efforts/e1/plan.md",
     ]) {
@@ -354,52 +232,6 @@ describe("init → uninstall round-trip", () => {
     expect(fs.readFileSync(path.join(root, ".gitignore"), "utf-8")).toBe("dist/\n");
   });
 
-  // ── Monorepo subdirectory (aegis/safety-fixes; see ATTRIBUTION.md) ─────────────────────
-  // init run in packages/app of a repository whose .git is two levels up.
-
-  test("exclude mode in a monorepo subdirectory writes the enclosing repo's exclude file, so nothing in .crank/ is committable", () => {
-    const { root, codexHome } = makeProject({ "packages/app/src/a.ts": "export const a = 1;\n" });
-    const app = path.join(root, "packages/app");
-    const init = cli(app, codexHome, "init", "--yes", "--git", "exclude", "--codex", "skip");
-    expect(init.status).toBe(0);
-    expect(init.stderr).not.toContain("not inside a git repository");
-    expect(fs.readFileSync(path.join(root, ".git/info/exclude"), "utf-8")).toContain(".crank/");
-    for (const rel of ["cerebrum.md", "anatomy-index.json", "config.json", "anatomy.md"])
-      expect(ignored(root, `packages/app/.crank/${rel}`)).toBe(true);
-    const status = spawnSync("git", ["status", "--porcelain", "-uall"], {
-      cwd: root,
-      encoding: "utf-8",
-    });
-    expect(status.stdout).not.toContain(".crank/");
-    cli(app, codexHome, "uninstall", "--yes", "--keep-crank");
-    expect(fs.readFileSync(path.join(root, ".git/info/exclude"), "utf-8")).not.toContain(".crank/");
-  });
-
-  test("a monorepo subdirectory project honours the enclosing repo's .gitignore when it indexes", () => {
-    const { root, codexHome } = makeProject({
-      ".gitignore": "packages/app/local-notes.md\n",
-      "packages/app/src/a.ts": "export const a = 1;\n",
-      "packages/app/local-notes.md": "# SYNTHETIC-IGNORED-CANARY\n",
-    });
-    const app = path.join(root, "packages/app");
-    expect(cli(app, codexHome, "init", "--yes", "--git", "exclude", "--codex", "skip").status).toBe(
-      0,
-    );
-    const index = JSON.parse(fs.readFileSync(path.join(app, ".crank/anatomy-index.json"), "utf-8"));
-    expect(Object.keys(index.files)).toContain("src/a.ts");
-    expect(Object.keys(index.files)).not.toContain("local-notes.md");
-    expect(JSON.stringify(index)).not.toContain("SYNTHETIC-IGNORED-CANARY");
-  });
-
-  test("exclude mode outside any git repository says it has nothing to write to", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "crank-nogit-"));
-    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "crank-codex-"));
-    fs.writeFileSync(path.join(root, "a.ts"), "export const a = 1;\n");
-    const init = cli(root, codexHome, "init", "--yes", "--git", "exclude", "--codex", "skip");
-    expect(init.status).toBe(0);
-    expect(init.stderr + init.stdout).toContain("not inside a git repository");
-  });
-
   test("upgrade replaces a pre-allowlist .crank/.gitignore, and restore brings the old one back", () => {
     const { root, codexHome } = makeProject();
     cli(root, codexHome, "init", "--yes", "--git", "commit", "--codex", "skip");
@@ -461,7 +293,12 @@ describe("init → uninstall round-trip", () => {
       "cerebrum-nudge.json",
       "cerebrum-dedup.json",
       "cerebrum-archive.md",
+      "anatomy.md",
+      "anatomy-index.json",
       "anatomy-index.lock",
+      "code.db-wal",
+      "code.db-shm",
+      "repair.lock",
       "journal.md.tmp",
     ]) {
       fs.writeFileSync(path.join(crank, name), "x");
@@ -566,6 +403,9 @@ describe("init → uninstall round-trip", () => {
     const init = cli(root, codexHome, "init", "--yes", "--git", "commit", "--codex", "skip");
     expect(init.status).toBe(0);
     expect(init.stdout).toContain("removed duplicate crank hooks from .claude/settings.local.json");
+    expect(init.stdout.indexOf("hooks wired into")).toBeLessThan(
+      init.stdout.indexOf("removed duplicate crank hooks"),
+    );
     const crankStarts = [".claude/settings.json", ".claude/settings.local.json"].flatMap((rel) => {
       const parsed = JSON.parse(fs.readFileSync(path.join(root, rel), "utf-8"));
       return (parsed.hooks?.SessionStart ?? []).filter((g: any) =>
@@ -614,41 +454,6 @@ describe("init → uninstall round-trip", () => {
     );
     cli(root, codexHome, "uninstall", "--yes", "--keep-crank");
     expect(fs.readFileSync(codexConfig, "utf-8")).toBe('model = "gpt-5.6"\n' + codexOwn);
-  });
-
-  // ADR 0016 trust lifecycle: a trust step that cannot write is reported, never
-  // thrown. Checked by hand to print the same lines on main before the adapters
-  // (Kate review round 2 asked for a pin of trust failure handling).
-  test("codex-trust write: an unwritable Codex config is reported by init, upgrade and uninstall", () => {
-    const { root, codexHome } = makeProject();
-    const codexConfig = path.join(codexHome, "config.toml");
-    fs.rmSync(codexConfig);
-    fs.mkdirSync(codexConfig); // a directory: unreadable as a file, for root too
-
-    const init = cli(
-      root,
-      codexHome,
-      "init",
-      "--yes",
-      "--codex",
-      "merge",
-      "--codex-trust",
-      "write",
-    );
-    expect(init.status).toBe(1);
-    expect(init.stderr + init.stdout).toContain("init failed partway");
-
-    const upgrade = cli(root, codexHome, "upgrade");
-    expect(upgrade.status).toBe(1);
-    expect(upgrade.stderr + upgrade.stdout).toContain("could not re-wire Codex hooks (EISDIR");
-
-    const uninstall = cli(root, codexHome, "uninstall", "--yes", "--keep-crank");
-    expect(uninstall.status).toBe(1);
-    const out = uninstall.stderr + uninstall.stdout;
-    expect(out).toContain("removed crank hooks from .codex/hooks.json");
-    expect(out).toContain(`could not remove crank-mem's entries from ${codexConfig} (EISDIR`);
-    expect(out).toContain("uninstalled.");
-    expect(fs.statSync(codexConfig).isDirectory()).toBe(true);
   });
 
   test("codex-trust write: upgrade leaves a repo-edited crank hook command untrusted", () => {
@@ -871,17 +676,12 @@ describe("init → uninstall round-trip", () => {
     expect(fs.existsSync(path.join(root, ".crank"))).toBe(false);
   });
 
-  // Changed in aegis/safety-fixes (see ATTRIBUTION.md): a second init used to refuse with exit 1.
-  // It now reports the install's health, changes nothing, and exits 0 when healthy.
-  test("a second init reports the install's health, changes nothing, and exits 0", () => {
+  test("double init refuses", () => {
     const { root, codexHome } = makeProject();
     cli(root, codexHome, "init", "--yes", "--codex", "skip");
-    const before = { tree: projectFiles(root), crank: crankFiles(root) };
     const second = cli(root, codexHome, "init", "--yes", "--codex", "skip");
-    expect(second.status).toBe(0);
-    expect(second.stdout).toContain("already initialized");
-    expect(second.stdout).toMatch(/^ {2}ok {4}claude/m);
-    expect({ tree: projectFiles(root), crank: crankFiles(root) }).toEqual(before);
+    expect(second.status).toBe(1);
+    expect(second.stderr).toContain("already initialized");
   });
 
   const notAManifest = (manifest: string): string =>

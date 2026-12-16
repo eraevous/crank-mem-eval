@@ -7,6 +7,7 @@ import {
   makeProject,
   runCli,
   snapshot,
+  tempDir,
   withEnv,
   type CliRun,
 } from "./helpers.ts";
@@ -15,8 +16,7 @@ import { newBackupDir } from "../src/cli/backups.ts";
 import { applyInstall, removeInstall, repairInstall, resolveCodex } from "../src/cli/install.ts";
 import type { Report } from "../src/cli/install-support.ts";
 import { defaultConfig, loadConfig, saveConfig } from "../src/hooks/lib/config.ts";
-import { crankHooks } from "../src/cli/agents.ts";
-import { CRANK_ALLOW_RULES } from "../src/cli/settings.ts";
+import { CRANK_ALLOW_RULES, crankHooks } from "../src/cli/settings.ts";
 import { V1_DDL } from "./fixtures/schema-v1.ts";
 
 function cli(cwd: string, codexHome: string, crankHome: string, ...args: string[]): CliRun {
@@ -158,7 +158,7 @@ describe("init records the Codex choice", () => {
     expect(run.stdout).toBe(
       [
         `crank-mem ${cliVersion()} initialized (runtime: bun, git: exclude)`,
-        "  indexed 2 files → .crank/anatomy.md",
+        "  indexed 2 files → .crank/code.db",
         ...initItemLines("exclude", "trust", codexHome),
         "Next: start a Claude Code session here — project memory injects at session start.",
         "Optional: install the audit skill — npx skills add ChrisLiva/crank-mem",
@@ -425,9 +425,12 @@ test("uninstall reports an unwritable .gitignore once and carries on", () => {
   initIn(p, "ignore", "review");
   const gitignore = path.join(root, ".gitignore");
   let un: Report;
+  let again: CliRun;
   try {
     fs.chmodSync(gitignore, 0o000);
     un = uninstallIn(p);
+    // The CLI's removal pass and its legacy sweep both reach .gitignore.
+    again = cli(root, p.codexHome, p.home, "uninstall", "--yes");
   } finally {
     fs.chmodSync(gitignore, 0o644);
   }
@@ -436,6 +439,10 @@ test("uninstall reports an unwritable .gitignore once and carries on", () => {
   expect(un.warnings[0]!.startsWith(GITIGNORE_EACCES)).toBe(true);
   expect(fs.existsSync(path.join(root, ".claude/settings.local.json"))).toBe(false);
   expect(fs.existsSync(path.join(root, ".codex/hooks.json"))).toBe(false);
+  expect(again.status).toBe(1);
+  const lines = again.stderr.split("\n").filter((l) => l !== "");
+  expect(lines.length).toBe(1);
+  expect(lines[0]!.startsWith(GITIGNORE_EACCES)).toBe(true);
 });
 
 test("a legacy-only uninstall reports an unreadable .gitignore and still sweeps crank/", () => {
@@ -572,6 +579,42 @@ for (const c of repairCases) {
   });
 }
 
+/** A `makeProject` moved to `<tmp>/my app`, a basename the project name must sanitize. */
+function spacedProject(): { root: string; codexHome: string } {
+  const made = makeProject();
+  const root = path.join(fs.realpathSync(tempDir("crank-name-")), "my app");
+  fs.renameSync(made.root, root);
+  return { root, codexHome: made.codexHome };
+}
+
+test("init writes the project name", () => {
+  const { root, codexHome } = spacedProject();
+  expect(cli(root, codexHome, makeCrankHome(), "init", "--yes", "--codex", "skip").status).toBe(0);
+  const raw = readConfig(root);
+  expect(raw.name).toBe("my-app");
+  expect(raw).not.toHaveProperty("max_files");
+}, 20_000);
+
+test("upgrade adds a missing project name and keeps an existing one", () => {
+  const { root, codexHome } = spacedProject();
+  const home = makeCrankHome();
+  expect(cli(root, codexHome, home, "init", "--yes", "--codex", "skip").status).toBe(0);
+  const { name: _name, ...unnamed } = readConfig(root);
+  const { codex: _codex, ...bare } = unnamed;
+  const cases: { config: Record<string, unknown>; name: string }[] = [
+    { config: unnamed, name: "my-app" },
+    { config: { ...unnamed, name: "custom" }, name: "custom" },
+    { config: { ...unnamed, name: "bad name" }, name: "bad name" },
+    { config: bare, name: "my-app" },
+    { config: { ...bare, name: "bad name" }, name: "bad name" },
+  ];
+  for (const c of cases) {
+    writeConfig(root, c.config);
+    expect(cli(root, codexHome, home, "upgrade").status).toBe(0);
+    expect(readConfig(root)).toEqual({ ...unnamed, name: c.name });
+  }
+}, 30_000);
+
 const legacyStampCases: { choice: Choice; set: Record<string, unknown> }[] = [
   { choice: "trust", set: { codex_trust_written: true } },
   { choice: "review", set: {} },
@@ -631,7 +674,7 @@ test("a corrupt Claude settings file costs only the Claude item", () => {
   expect(up.stderr).toContain("crank-mem: could not re-wire Claude Code hooks (");
   expect(fs.readFileSync(settings, "utf-8")).toBe("{ broken");
   expect(up.stdout).toContain("  wrote the allowlist .crank/.gitignore\n");
-  expect(up.stdout).toContain("  migrated memory.db v1 → v2\n");
+  expect(up.stdout).toContain("  migrated memory.db v1 → v3\n");
   expect(fs.readFileSync(codexHooks).equals(codexHooksBefore)).toBe(true);
   expect(up.stdout).toContain(
     "  Codex trust: open codex once in this project and accept the hooks review\n  (or headless: codex --dangerously-bypass-hook-trust)\n",
@@ -868,12 +911,12 @@ test("init leaves an existing cerebrum alone", () => {
   expect(fs.readFileSync(cerebrumPath, "utf-8")).toBe("# Mine\n");
 });
 
-test("a failing first scan stops init before wiring anything", () => {
+test("a failing first file scan stops init before wiring anything", () => {
   const { root, codexHome } = makeProject();
   const exclude = path.join(root, ".git/info/exclude");
   const before = snapshot(root);
   const excludeBefore = fs.readFileSync(exclude);
-  fs.mkdirSync(path.join(root, ".crank/anatomy-index.json"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".crank/code.db"), { recursive: true });
   const run = cli(
     root,
     codexHome,
@@ -885,11 +928,9 @@ test("a failing first scan stops init before wiring anything", () => {
     ...CODEX_FLAGS.review,
   );
   expect(run.status).toBe(1);
-  expect(run.stderr).toContain("crank-mem: EISDIR");
-  // aegis/safety-fixes: the journal records the unfinished init, and one hint covers both cases.
-  expect(run.stderr).toContain("crank-mem init --rollback");
+  expect(run.stderr).toContain("crank-mem: could not write code.db (");
+  expect(run.stderr).toContain("init failed before wiring anything — delete .crank/ and retry.\n");
   expect(fs.existsSync(configPath(root))).toBe(false);
-  expect(fs.existsSync(path.join(root, ".crank/install-journal.json"))).toBe(true);
   expect(snapshot(root)).toEqual(before);
   expect(fs.readFileSync(exclude).equals(excludeBefore)).toBe(true);
 });
@@ -914,8 +955,7 @@ test("a failing item stops init partway", () => {
   expect(run.stdout).toBe("");
   expect(run.stderr).toContain("crank-mem: EISDIR");
   expect(run.stderr).toContain(
-    // aegis/safety-fixes: the journal-based recovery replaces the uninstall hint.
-    "init failed partway — run `crank-mem init --rollback` to undo it, or fix the cause and run `crank-mem init --resume`.",
+    "init failed partway — run `crank-mem uninstall --restore` to roll back.",
   );
   expect(fs.existsSync(path.join(root, ".codex/hooks.json"))).toBe(false);
   expect(fs.readFileSync(exclude).equals(excludeBefore)).toBe(true);

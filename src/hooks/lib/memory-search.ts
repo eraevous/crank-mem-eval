@@ -1,15 +1,26 @@
 import type * as sqlite from "node:sqlite";
 import type { Memory } from "./memory.ts";
-import { all, hasVectors, LINE_COLUMNS, lineFilters, NEWEST_FIRST, toLine } from "./memory-read.ts";
+import { all, hasVectors, LINE_COLUMNS, lineFilters, toLine } from "./memory-read.ts";
 import type { ObservationLine } from "./wire.ts";
 
 // Search fuses a keyword list, a vector list and a graph list by weighted reciprocal rank,
 // weight / (RRF_K + rank): 1 for the keyword and vector lists, GRAPH_WEIGHT for the graph list,
 // so a row only the graph list holds ranks below every row of the other two. Each list is cut
-// at LIST_DEPTH rows; equal scores go to the newest row.
+// at LIST_DEPTH rows; equal scores go to the newest row. The keyword list is the AND match of
+// every term. In hybrid mode, when no observation matches every term, it keeps observations
+// matching at least OR_MIN_TERMS of the query's first OR_MAX_TERMS content terms (stop words
+// and punctuation-only terms dropped, duplicates counted once); keyword-only mode falls back to
+// OR over every term.
 const RRF_K = 60;
 const GRAPH_WEIGHT = 0.3;
 const LIST_DEPTH = 50;
+const OR_MIN_TERMS = 2;
+const OR_MAX_TERMS = 32;
+const STOP_WORDS = new Set(
+  "a an and are as at be but by can did do does for from had has have how i if in into is it its me my not of on or our so that the their them then there these this to us was we were what when where which who why will with would you your".split(
+    " ",
+  ),
+);
 
 function newestFirst(a: ObservationLine, b: ObservationLine): number {
   return b.createdAtMs - a.createdAtMs || b.id - a.id;
@@ -24,6 +35,19 @@ function ftsQuery(text: string, joiner: " " | " OR "): string {
     .join(joiner);
 }
 
+/** The first spelling of each distinct content term (normal form not empty, not a stop word), at most OR_MAX_TERMS. */
+function contentTerms(text: string): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const term of text.split(/\s+/)) {
+    const normal = term.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+    if (!normal || STOP_WORDS.has(normal) || seen.has(normal)) continue;
+    seen.add(normal);
+    terms.push(term);
+  }
+  return terms.slice(0, OR_MAX_TERMS);
+}
+
 function dot(a: Float32Array, b: Float32Array): number {
   let sum = 0;
   for (let i = 0; i < Math.min(a.length, b.length); i++) sum += a[i]! * b[i]!;
@@ -36,41 +60,64 @@ export function search(
 ): ReturnType<Memory["search"]> {
   const { filters, params } = lineFilters(query);
   const where = filters.map((f) => ` AND ${f}`).join("");
-  const keyword = (joiner: " " | " OR "): ObservationLine[] => {
-    const match = ftsQuery(query.text, joiner);
+  const keyword = (
+    match: string,
+    restrict = { clause: "", params: [] as sqlite.SQLInputValue[] },
+  ): ObservationLine[] => {
     if (!match) return [];
     return all(
       db,
       `SELECT ${LINE_COLUMNS} FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid
-         WHERE observations_fts MATCH ?${where}
+         WHERE observations_fts MATCH ?${restrict.clause}${where}
          ORDER BY bm25(observations_fts), o.created_at DESC, o.id DESC LIMIT ?`,
       match,
+      ...restrict.params,
       ...params,
       LIST_DEPTH,
     ).map(toLine);
   };
-  const linkedTo = (paths: string[]): string =>
-    `o.id IN (SELECT observation_id FROM observation_files WHERE path IN (${paths.map(() => "?").join(", ")}))`;
-  const linked = (paths: string[], notPaths: string[]): ObservationLine[] => {
-    if (paths.length === 0) return [];
-    const exclude = notPaths.length === 0 ? "" : ` AND NOT ${linkedTo(notPaths)}`;
+  // Rows matching at least `need` distinct content terms, one FTS arm per term, ranked by bm25 over their OR.
+  const partial = (): ObservationLine[] => {
+    const terms = contentTerms(query.text);
+    const arms = terms
+      .map(() => "SELECT rowid FROM observations_fts WHERE observations_fts MATCH ?")
+      .join(" UNION ALL ");
+    return keyword(ftsQuery(terms.join(" "), " OR "), {
+      clause: ` AND o.id IN (SELECT rowid FROM (${arms}) GROUP BY rowid HAVING count(*) >= ?)`,
+      params: [...terms.map((t) => ftsQuery(t, " ")), Math.min(OR_MIN_TERMS, terms.length)],
+    });
+  };
+  // Each related file holds its weight (a seed's 1/seeds, a neighbour's share) and splits it evenly
+  // over the rows linked to it; a row scores the sum its files pass on, so a file linked to many
+  // rows counts for little toward any one of them.
+  const walked = (): ObservationLine[] => {
+    const { seeds, neighbours } = query.related;
+    const weighted: [string, number][] = [
+      ...seeds.map((s): [string, number] => [s, 1 / seeds.length]),
+      ...neighbours.map((n): [string, number] => [n.path, n.weight]),
+    ];
+    if (weighted.length === 0) return [];
     return all(
       db,
-      `SELECT ${LINE_COLUMNS} FROM observations o
-         WHERE ${linkedTo(paths)}${exclude}${where} ${NEWEST_FIRST} LIMIT ?`,
-      ...paths,
-      ...notPaths,
+      `WITH w(path, weight) AS (VALUES ${weighted.map(() => "(?, ?)").join(", ")}),
+         links AS (SELECT DISTINCT f.path, f.observation_id FROM observation_files f JOIN w USING (path)),
+         per AS (SELECT path, count(*) AS n FROM links GROUP BY path),
+         s AS (SELECT l.observation_id AS id, sum(w.weight / per.n) AS score
+                 FROM links l JOIN w USING (path) JOIN per USING (path) GROUP BY l.observation_id)
+       SELECT ${LINE_COLUMNS} FROM observations o JOIN s ON s.id = o.id
+         WHERE s.score > 0${where} ORDER BY s.score DESC, o.created_at DESC, o.id DESC LIMIT ?`,
+      ...weighted.flat(),
       ...params,
       LIST_DEPTH,
     ).map(toLine);
   };
   const lists: { rows: ObservationLine[]; weight: number }[] = [];
   const vector = query.vector;
+  const and = keyword(ftsQuery(query.text, " "));
   if (!vector || !hasVectors(db, vector.model)) {
-    const and = keyword(" ");
-    lists.push({ rows: and.length > 0 ? and : keyword(" OR "), weight: 1 });
+    lists.push({ rows: and.length > 0 ? and : keyword(ftsQuery(query.text, " OR ")), weight: 1 });
   } else {
-    lists.push({ rows: keyword(" "), weight: 1 });
+    lists.push({ rows: and.length > 0 ? and : partial(), weight: 1 });
     lists.push({
       rows: all(
         db,
@@ -92,8 +139,7 @@ export function search(
       weight: 1,
     });
   }
-  const { seeds, neighbours } = query.related;
-  const graph = [...linked(seeds, []), ...linked(neighbours, seeds)].slice(0, LIST_DEPTH);
+  const graph = walked();
   if (graph.length > 0) lists.push({ rows: graph, weight: GRAPH_WEIGHT });
   const fused = new Map<number, { line: ObservationLine; score: number }>();
   for (const { rows, weight } of lists) {
@@ -105,6 +151,5 @@ export function search(
   }
   return [...fused.values()]
     .sort((x, y) => y.score - x.score || newestFirst(x.line, y.line))
-    .slice(0, query.limit)
-    .map((entry) => entry.line);
+    .slice(0, query.limit);
 }

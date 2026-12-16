@@ -3,11 +3,11 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as path from "node:path";
-import { CONFIG_FILE, CRANK_DIR, loadConfig } from "../hooks/lib/config.ts";
+import { CRANK_DIR, loadConfig } from "../hooks/lib/config.ts";
 import { isProjectFile } from "../hooks/lib/hook-io.ts";
-import { memoryPath, memoryStatus, withReader } from "../hooks/lib/memory.ts";
+import { memoryPath, type MemoryReader, readStore, storeStatus } from "../hooks/lib/memory.ts";
+import { readCodeDb } from "../hooks/lib/code-db.ts";
 import { relatedFiles } from "../hooks/lib/related-files.ts";
-import { loadIndex } from "../hooks/lib/store.ts";
 import { readUsage } from "../hooks/lib/usage.ts";
 import {
   ACTIVITY_DAYS,
@@ -17,11 +17,14 @@ import {
   type ObservationLine,
   type ProposalRow,
   type StaleRow,
+  STORE_TEXT,
   type UpdateStatus,
 } from "../hooks/lib/wire.ts";
 import { EMBED_MODEL } from "../daemon/embedder.ts";
 import { queryVector } from "./recall.ts";
-import { registeredRoots } from "../hooks/lib/registry.ts";
+import { projectName } from "../hooks/lib/owner.ts";
+import { installedStores } from "../hooks/lib/registry.ts";
+import { readUntouched } from "../hooks/lib/untouched.ts";
 import { captureSummary } from "./stats.ts";
 import {
   checkDue,
@@ -31,7 +34,7 @@ import {
   updateAvailable,
 } from "./updates.ts";
 import { activityDays, usageMetrics, windowStart } from "./usage-metrics.ts";
-import { cliVersion, installedCopy, releaseBase } from "./version.ts";
+import { currentVersion, installedCopy, releaseBase } from "./version.ts";
 
 // The dashboard's HTTP server: loopback only, and every request carries the
 // session cookie, which the URL's `?token=` trades for once. The checks run
@@ -98,15 +101,12 @@ type Project = { id: string; name: string; root: string };
  * listed under the root that holds the store, ordered by name and then root.
  */
 function listProjects(): Project[] {
-  const byStore = new Map<string, Project>();
-  for (const registered of registeredRoots()) {
-    if (!fs.existsSync(path.join(registered, CRANK_DIR, CONFIG_FILE))) continue;
-    const storeDir = path.dirname(memoryPath(registered));
-    const root = path.dirname(storeDir);
-    const id = crypto.createHash("sha256").update(storeDir).digest("hex").slice(0, 12);
-    byStore.set(storeDir, { id, name: path.basename(root), root });
-  }
-  return [...byStore.values()].sort(
+  const projects = installedStores().map(({ root, storeDir }) => ({
+    id: crypto.createHash("sha256").update(storeDir).digest("hex").slice(0, 12),
+    name: projectName(root),
+    root,
+  }));
+  return projects.sort(
     (a, b) =>
       (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) ||
       (a.root < b.root ? -1 : a.root > b.root ? 1 : 0),
@@ -118,7 +118,7 @@ function projectById(id: string): Project | null {
 }
 
 function projectsBody(): string {
-  const projects = listProjects().map((p) => ({ ...p, memory: memoryStatus(memoryPath(p.root)) }));
+  const projects = listProjects().map((p) => ({ ...p, memory: storeStatus(p.root) }));
   return JSON.stringify({ projects });
 }
 
@@ -138,13 +138,21 @@ function pageOf<T>(
   return { rows: kept, next: rows.length > limit ? cursor(kept[kept.length - 1]!) : null };
 }
 
-/** A decimal row id, or null for anything else. */
 function parseId(s: string): number | null {
   return /^\d+$/.test(s) ? Number(s) : null;
 }
 
 const PAGE = 50;
 type Answer = { status: number; body?: unknown };
+
+/** `fn`'s answer over the project's store, or the store's note as the body when it does not open. */
+async function storeBody<T>(
+  root: string,
+  fn: (memory: MemoryReader) => T | Promise<T>,
+): Promise<T | { note: string }> {
+  const read = await readStore(root, fn);
+  return read.status === "open" ? read.value : { note: STORE_TEXT[read.status].note };
+}
 
 /** `GET …/observations`: one page of lines, newest first. */
 async function observations(root: string, params: URLSearchParams): Promise<Answer> {
@@ -155,23 +163,28 @@ async function observations(root: string, params: URLSearchParams): Promise<Answ
   if (beforeParam !== null && before === null) return { status: 400 };
   if (type !== null && !isObservationType(type)) return { status: 400 };
   if (q !== null && q.trim() === "") return { status: 400 };
+  const file = params.get("file");
   const filters = {
     type,
-    file: params.get("file"),
+    files: file === null ? null : [file],
     stale: params.get("stale") === "1",
   };
-  const body = await withReader(memoryPath(root), async (memory) => {
+  const body = await storeBody(root, async (memory) => {
     if (q !== null) {
       const vector = await queryVector(memory, q);
-      const lines = memory.search({
+      const hits = memory.search({
         ...filters,
         text: q,
         vector,
         sinceMs: null,
         limit: PAGE,
-        related: relatedFiles(loadIndex(path.join(root, CRANK_DIR)), q),
+        related: readCodeDb(root, (db) => relatedFiles(db, q)),
       });
-      return { rows: lines, next: null, mode: vector !== null ? "hybrid" : "keyword" };
+      return {
+        rows: hits.map((hit) => hit.line),
+        next: null,
+        mode: vector !== null ? "hybrid" : "keyword",
+      };
     }
     const page = pageOf(
       memory.list({
@@ -191,7 +204,7 @@ async function observations(root: string, params: URLSearchParams): Promise<Answ
 async function observation(root: string, oid: string): Promise<Answer> {
   const id = parseId(oid);
   if (id === null) return { status: 400 };
-  const body = await withReader(memoryPath(root), (memory) => memory.get([id])[0] ?? null);
+  const body = await storeBody(root, (memory) => memory.get([id])[0] ?? null);
   return body === null ? { status: 404 } : { status: 200, body };
 }
 
@@ -202,7 +215,7 @@ async function proposals(root: string, params: URLSearchParams): Promise<Answer>
   const state = params.get("state");
   if (beforeParam !== null && beforeId === null) return { status: 400 };
   if (state !== null && !isProposalState(state)) return { status: 400 };
-  const body = await withReader(memoryPath(root), (memory) =>
+  const body = await storeBody(root, (memory) =>
     pageOf(memory.proposalRows({ state, beforeId, limit: PAGE + 1 }), PAGE, (row: ProposalRow) =>
       String(row.id),
     ),
@@ -215,7 +228,7 @@ async function stale(root: string, params: URLSearchParams): Promise<Answer> {
   const beforeParam = params.get("before");
   const before = beforeParam === null ? null : parseCursor(beforeParam);
   if (beforeParam !== null && before === null) return { status: 400 };
-  const body = await withReader(memoryPath(root), (memory) =>
+  const body = await storeBody(root, (memory) =>
     pageOf(
       memory.staleRows({
         before: before && { staleAtMs: before.ms, id: before.id },
@@ -233,7 +246,7 @@ async function consolidations(root: string, params: URLSearchParams): Promise<An
   const beforeParam = params.get("before");
   const beforeId = beforeParam === null ? null : parseId(beforeParam);
   if (beforeParam !== null && beforeId === null) return { status: 400 };
-  const body = await withReader(memoryPath(root), (memory) =>
+  const body = await storeBody(root, (memory) =>
     pageOf(memory.consolidationRows({ beforeId, limit: PAGE + 1 }), PAGE, (row: ConsolidationRow) =>
       String(row.id),
     ),
@@ -251,7 +264,7 @@ async function activity(root: string, params: URLSearchParams): Promise<Answer> 
   const days = ACTIVITY_DAYS.find((d) => String(d) === params.get("days"));
   if (days === undefined) return { status: 400 };
   const start = windowStart(Date.now(), days);
-  const body = await withReader(memoryPath(root), (memory) => ({
+  const body = await storeBody(root, (memory) => ({
     days: activityDays(memory.activity(start.getTime()), start, days),
   }));
   return { status: 200, body };
@@ -269,7 +282,7 @@ async function usage(root: string, params: URLSearchParams): Promise<Answer> {
       : line,
   );
   const opts = { nowMs: Date.now(), days, manual: manual === "1" };
-  const body = await withReader(memoryPath(root), (memory) =>
+  const body = await storeBody(root, (memory) =>
     usageMetrics(events, {
       ...opts,
       titles: (ids) => new Map(memory.get(ids).map((o) => [o.id, o.title])),
@@ -369,7 +382,7 @@ function updateStatus(): UpdateStatus {
     notesUrl: `${releaseBase()}/tag/${state.latest.tag}`,
   };
   return {
-    installed: cliVersion(),
+    installed: currentVersion(),
     installedCopy: installedCopy(),
     latest,
     available: updateAvailable(state),
@@ -377,13 +390,19 @@ function updateStatus(): UpdateStatus {
     error: state.error,
     auto: state.auto,
     checkDaily: state.checkDaily,
-    behind: laggingProjects(cliVersion()),
+    behind: laggingProjects(currentVersion()),
   };
 }
 
 function serveUpdates(res: http.ServerResponse, url: URL): boolean {
   if (url.pathname !== "/api/updates") return false;
   sendAnswer(res, { status: 200, body: updateStatus() });
+  return true;
+}
+
+function serveUntouched(res: http.ServerResponse, url: URL): boolean {
+  if (url.pathname !== "/api/untouched") return false;
+  sendAnswer(res, { status: 200, body: { repos: readUntouched() } });
   return true;
 }
 
@@ -434,6 +453,7 @@ export async function serveDashboard(opts: {
     if (refuseCookie(req, res, opts.token)) return;
     if (serveProjects(res, url)) return;
     if (serveUpdates(res, url)) return;
+    if (serveUntouched(res, url)) return;
     if (serveProjectRoute(res, url)) return;
     serveStatic(res, url, opts.distDir);
   });

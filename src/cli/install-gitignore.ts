@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { readJsonObject } from "../hooks/lib/config.ts";
+import { installedRoots } from "../hooks/lib/registry.ts";
 import {
   addIgnoreLines,
   ensureCrankGitignore,
@@ -15,6 +17,7 @@ import {
   modeIgnoreFile,
   pushLine,
   report,
+  type InstallContext,
   type InstallItem,
   type Report,
 } from "./install-support.ts";
@@ -52,45 +55,63 @@ function unignoreForCommit(r: Report, root: string, backup: (file: string) => vo
     );
 }
 
+// Commit mode drops a stale ignore block; ignore and exclude mode regain a
+// missing one, whose absence exposes .crank/ to git. Returns the ignore file
+// it added the block to, or null.
+function ensureGitIgnoreState(ctx: InstallContext, r: Report): string | null {
+  const { root, config } = ctx;
+  const backup = backupWith(ctx);
+  if (config.git === "commit") {
+    unignoreForCommit(r, root, backup);
+    return null;
+  }
+  const ignoreFile = modeIgnoreFile(root, config.git);
+  return ignoreFile !== null && addIgnoreLines(ignoreFile, backup) ? ignoreFile : null;
+}
+
 /** Exclude mode outside any git repository has nothing to write to; say so instead of staying silent. */
 const EXCLUDE_NO_REPO =
   "crank-mem: warning: git mode is exclude, but this project is not inside a git repository, so nothing keeps .crank/ out of git if one is created later.";
 
+/**
+ * Another installed project in exclude mode whose block lives in the same exclude file, or null.
+ *
+ * Added in our line (see ATTRIBUTION.md; Codex review on PR #15): packages of one monorepo, and a
+ * main checkout with its linked worktrees, share the enclosing repository's exclude file and its
+ * one unanchored `.crank/` block, so removing it for one project would expose the others' .crank/.
+ */
+function otherExcludeUser(root: string, excludeFile: string): string | null {
+  const target = path.resolve(excludeFile);
+  for (const other of installedRoots()) {
+    if (path.resolve(other) === path.resolve(root)) continue;
+    if (readJsonObject(path.join(other, ".crank", "config.json"))?.git !== "exclude") continue;
+    const file = modeIgnoreFile(other, "exclude");
+    if (file !== null && path.resolve(file) === target) return other;
+  }
+  return null;
+}
+
 export const gitIgnoreState: InstallItem = {
   apply(ctx) {
-    const { root, config } = ctx;
-    const backup = backupWith(ctx);
     const r = report();
-    if (config.git === "commit") {
-      unignoreForCommit(r, root, backup);
-      return r;
-    }
-    const ignoreFile = modeIgnoreFile(root, config.git);
-    if (ignoreFile) addIgnoreLines(ignoreFile, backup);
-    else if (config.git === "exclude") r.warnings.push(EXCLUDE_NO_REPO);
+    ensureGitIgnoreState(ctx, r);
+    if (ctx.config.git === "exclude" && modeIgnoreFile(ctx.root, "exclude") === null)
+      r.warnings.push(EXCLUDE_NO_REPO);
     return r;
   },
-  // Ignore and exclude mode regain a missing ignore block, whose absence
-  // exposes .crank/ to git.
   repair(ctx) {
     const { root, config } = ctx;
-    const backup = backupWith(ctx);
     const r = report();
-    if (config.git === "commit") {
-      attemptRepair(r, "check .crank/cerebrum.md against git ignores", () =>
-        unignoreForCommit(r, root, backup),
-      );
-      return r;
-    }
     const ignoreFile = modeIgnoreFile(root, config.git);
-    if (ignoreFile) {
-      attemptRepair(r, `write ${path.relative(root, ignoreFile)}`, () => {
-        if (addIgnoreLines(ignoreFile, backup))
-          r.lines.push(
-            `  added the crank-mem .crank/ ignore block to ${path.relative(root, ignoreFile)}`,
-          );
-      });
-    }
+    const action =
+      ignoreFile === null
+        ? "check .crank/cerebrum.md against git ignores"
+        : `write ${path.relative(root, ignoreFile)}`;
+    attemptRepair(r, action, () => {
+      const added = ensureGitIgnoreState(ctx, r);
+      if (added !== null)
+        r.lines.push(`  added the crank-mem .crank/ ignore block to ${path.relative(root, added)}`);
+    });
     return r;
   },
   remove({ root, crankDir }) {
@@ -100,7 +121,12 @@ export const gitIgnoreState: InstallItem = {
       removeIgnoreLines(gitignore);
       pushLine(r.lines, deleteNowEmpty(root, crankDir, gitignore, isBlank));
     });
-    attemptRemoval(r, root, gitExclude, () => removeIgnoreLines(gitExclude));
+    const sharer = otherExcludeUser(root, gitExclude);
+    if (sharer === null) attemptRemoval(r, root, gitExclude, () => removeIgnoreLines(gitExclude));
+    else
+      r.lines.push(
+        `  kept the crank-mem .crank/ ignore block in ${path.relative(root, gitExclude)}: ${sharer} still uses it`,
+      );
     return r;
   },
 };

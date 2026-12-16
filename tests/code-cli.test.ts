@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { codeSymbols, grammarFor } from "../src/cli/code-symbols.ts";
+import { codeFacts, codeSymbols, grammarFor } from "../src/cli/code-symbols.ts";
 import { outlinePage, preorder } from "../src/cli/code.ts";
 import { childEnv, makeCrankProject, REPO_ROOT, runCli, tempDir, type CliRun } from "./helpers.ts";
 
@@ -490,7 +490,7 @@ describe("refusals", () => {
         {
           status: 1,
           stdout: "",
-          stderr: "crank-mem: not initialized here — run `crank-mem init` first.\n",
+          stderr: "crank-mem: a.ts is outside every installed project.\n",
         },
       ]);
     }
@@ -523,8 +523,11 @@ describe("refusals", () => {
       ]);
       expect(tree()).toEqual(before);
     };
-    refuses(outside, `${outside} is outside this project.`);
-    refuses("/nonexistent-crank-dir/a.ts", "/nonexistent-crank-dir/a.ts is outside this project.");
+    refuses(outside, `${outside} is outside every installed project.`);
+    refuses(
+      "/nonexistent-crank-dir/a.ts",
+      "/nonexistent-crank-dir/a.ts is outside every installed project.",
+    );
     refuses("src/link.ts", "src/link.ts is outside this project.");
     refuses(
       "src/credentials.ts",
@@ -622,6 +625,19 @@ describe("families", () => {
       ).toEqual(headers);
     });
 
+    test(`call sites reproduce the committed calls for ${fixture}`, async () => {
+      const { text } = golden(fixture);
+      const calls = fs.readFileSync(path.join(FIXTURES, `${fixture}.calls`), "utf8");
+      const facts = await codeFacts(text, grammarFor(file)!);
+      expect(facts).not.toBeNull();
+      const entries = preorder(facts!.symbols);
+      const lines = facts!.calls.map(
+        (c) =>
+          `${c.line} ${c.enclosing === null ? "-" : entries[c.enclosing]!.symbol.qualified} → ${c.callee} (${c.receiver})`,
+      );
+      expect(lines.join("\n") + "\n").toBe(calls);
+    });
+
     test(`outline and unfold match the committed expectation for ${fixture}`, async () => {
       const { text, outline, headers } = golden(fixture);
       const root = makeCrankProject({ [file]: text });
@@ -639,4 +655,13 @@ describe("families", () => {
       ]);
     }, 30_000);
   }
+});
+
+describe("call cap", () => {
+  test("a file of 5,001 calls records the first 5,000, the last on line 5,000", async () => {
+    const text = Array.from({ length: 5001 }, () => "f();").join("\n");
+    const facts = await codeFacts(text, "typescript");
+    expect(facts!.calls).toHaveLength(5000);
+    expect(facts!.calls.at(-1)).toMatchObject({ line: 5000, callee: "f", receiver: "bare" });
+  });
 });

@@ -5,16 +5,11 @@ import * as path from "node:path";
 import type * as sqlite from "node:sqlite";
 import { cliVersion } from "../src/cli/version.ts";
 import { loadConfig, saveConfig } from "../src/hooks/lib/config.ts";
-import type { UpdateStatus } from "../src/hooks/lib/wire.ts";
+import { UNTOUCHED_FILE } from "../src/hooks/lib/untouched.ts";
+import { STORE_TEXT, type UpdateStatus } from "../src/hooks/lib/wire.ts";
+import { memoryPath, openStoreForWrite, type Memory } from "../src/hooks/lib/memory.ts";
 import {
-  MEMORY_NEWER_NOTE,
-  MEMORY_UNREADABLE_NOTE,
-  memoryPath,
-  NO_MEMORY_NOTE,
-  openMemory,
-  type Memory,
-} from "../src/hooks/lib/memory.ts";
-import {
+  buildGraph,
   cleanup,
   dashboardFixture,
   git,
@@ -270,7 +265,11 @@ describe("dashboard server", () => {
     });
     const file = tokenFile(home);
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(fs.readFileSync(file, "utf-8"))).toEqual({ token: first.token });
+    expect(JSON.parse(fs.readFileSync(file, "utf-8"))).toEqual({
+      token: first.token,
+      pid: expect.any(Number),
+      version: cliVersion(),
+    });
     expect(await first.stop()).toBe(0);
 
     const second = await startDashboard(home, ["--port", "0"], { cwd: makeCrankProject() });
@@ -287,7 +286,11 @@ describe("dashboard server", () => {
       expect(dash.token).toMatch(/^[0-9a-f]{64}$/);
       expect(seen).not.toContain(dash.token);
       seen.push(dash.token);
-      expect(JSON.parse(fs.readFileSync(file, "utf-8"))).toEqual({ token: dash.token });
+      expect(JSON.parse(fs.readFileSync(file, "utf-8"))).toEqual({
+        token: dash.token,
+        pid: expect.any(Number),
+        version: cliVersion(),
+      });
       expect(fs.statSync(file).mode & 0o777).toBe(0o600);
       await dash.stop();
     }
@@ -322,16 +325,17 @@ describe("dashboard server", () => {
     }
   }, 20_000);
 
-  test("SIGTERM and SIGINT each exit 0, free the port and leave the token file alone", async () => {
+  test("SIGTERM and SIGINT each exit 0, free the port and keep the token", async () => {
     const home = makeCrankHome();
-    let before: Buffer | undefined;
+    const storedToken = () => JSON.parse(fs.readFileSync(tokenFile(home), "utf-8")).token;
+    let before: string | undefined;
     for (const signal of ["SIGTERM", "SIGINT"] as const) {
       const dash = await startDashboard(home, ["--port", "0"]);
-      before ??= fs.readFileSync(tokenFile(home));
+      before ??= storedToken();
       expect((await dash.get("/")).status).toBe(200);
       expect([signal, await dash.stop(signal)]).toEqual([signal, 0]);
       await listenOn(portOf(dash.url));
-      expect(fs.readFileSync(tokenFile(home)).equals(before)).toBe(true);
+      expect(storedToken()).toBe(before!);
     }
   }, 30_000);
 
@@ -435,6 +439,12 @@ describe("project registry", () => {
     const ties = ["p2", "p1"]
       .map((p) => registeredProject(home, path.join(tieParent, p, "same")))
       .reverse();
+    // init names the second `same-2`; a name set by hand can still tie.
+    for (const root of ties) {
+      const file = path.join(root, ".crank/config.json");
+      const config = JSON.parse(fs.readFileSync(file, "utf-8"));
+      fs.writeFileSync(file, JSON.stringify({ ...config, name: "same" }));
+    }
     const dash = await startDashboard(home, ["--port", "0"]);
     const entry = (root: string, memory: string) => ({
       id: projectId(root),
@@ -467,6 +477,8 @@ describe("project registry", () => {
     git(main, "worktree", "add", "-q", worktree);
     expect(runCli(worktree, ["upgrade"], { CRANK_HOME: home }).status).toBe(0);
     const standalone = registeredProject(home);
+    const standaloneDir = path.join(standalone, ".crank");
+    saveConfig(standaloneDir, { ...loadConfig(standaloneDir), name: "custom" });
     expect(registry(home).projects.map((p) => p.root)).toEqual([
       fs.realpathSync(main),
       fs.realpathSync(worktree),
@@ -474,9 +486,13 @@ describe("project registry", () => {
     ]);
 
     const dash = await startDashboard(home, ["--port", "0"]);
-    const roots = async () =>
-      ((await projects(dash)) as { projects: { root: string }[] }).projects.map((p) => p.root);
-    expect(await roots()).toEqual([standalone, fs.realpathSync(main)]);
+    const listed = async () =>
+      ((await projects(dash)) as { projects: { root: string; name: string }[] }).projects;
+    const roots = async () => (await listed()).map((p) => p.root);
+    expect((await listed()).map((p) => [p.name, p.root])).toEqual([
+      ["custom", standalone],
+      ["main", fs.realpathSync(main)],
+    ]);
     const before = fs.readFileSync(registryFile(home));
     fs.rmSync(path.join(standalone, ".crank/config.json"));
     expect(await roots()).toEqual([fs.realpathSync(main)]);
@@ -530,6 +546,7 @@ describe("memory view", () => {
       "src/a.ts": 'import { b } from "./b";\nexport const a = b;\n',
       "src/b.ts": "export const b = 1;\n",
     });
+    buildGraph(root);
     const [o1] = seedMemory(root, [
       { title: "Lock budget raised", narrative: "budget", filesModified: ["src/b.ts"] },
     ]);
@@ -694,13 +711,18 @@ describe("memory view", () => {
     plantMemory(newer, "newer");
     const unreadable = registeredCopy(home);
     plantMemory(unreadable, "unreadable");
+    const broken = registeredCopy(home);
+    plantMemory(broken, "broken");
     const seeded = registeredCopy(home);
     const [id] = seedMemory(seeded, [{ title: "Still here" }]);
     const dash = await startDashboard(home, ["--port", "0"]);
+    const listed = (await projects(dash)) as { projects: { root: string; memory: string }[] };
+    expect(listed.projects.find((p) => p.root === broken)?.memory).toBe("unreadable");
     for (const [root, note] of [
-      [missing, NO_MEMORY_NOTE],
-      [newer, MEMORY_NEWER_NOTE],
-      [unreadable, MEMORY_UNREADABLE_NOTE],
+      [missing, STORE_TEXT.missing.note],
+      [newer, STORE_TEXT.newer.note],
+      [unreadable, STORE_TEXT.unreadable.note],
+      [broken, STORE_TEXT.unreadable.note],
     ] as const) {
       for (const route of [
         "observations",
@@ -712,7 +734,9 @@ describe("memory view", () => {
         expect(await memoryJson(dash, root, route)).toEqual({ note });
       }
     }
-    expect(await memoryJson(dash, missing, "activity?days=7")).toEqual({ note: NO_MEMORY_NOTE });
+    expect(await memoryJson(dash, missing, "activity?days=7")).toEqual({
+      note: STORE_TEXT.missing.note,
+    });
     const lines = (await memoryJson(dash, seeded, "observations")).rows as Line[];
     expect(lines.map((l) => [l.id, l.title])).toEqual([[id!, "Still here"]]);
   }, 20_000);
@@ -720,15 +744,13 @@ describe("memory view", () => {
   test("a route that throws after its store opens answers 500, and the server keeps serving", async () => {
     const home = makeCrankHome();
     const root = registeredCopy(home);
+    const [id] = seedMemory(root, [{ title: "Bad facts" }]);
     const mod = process.getBuiltinModule("node:sqlite") as typeof sqlite;
     const db = new mod.DatabaseSync(path.join(root, ".crank/memory.db"));
-    db.exec("PRAGMA user_version = 2");
+    db.prepare("UPDATE observations SET facts = 'not json' WHERE id = ?").run(id!);
     db.close();
     const dash = await startDashboard(home, ["--port", "0"]);
-    expect(((await projects(dash)) as { projects: { memory: string }[] }).projects).toEqual([
-      expect.objectContaining({ memory: "open" }),
-    ]);
-    for (const route of ["observations", "observations?q=walrus", "observations/1"]) {
+    for (const route of [`observations/${id}`, `observations/${id}`]) {
       const res = await dash.get(`/api/projects/${projectId(root)}/${route}`);
       expect([
         route,
@@ -764,7 +786,7 @@ type ProposalJson = {
 
 /** Run `fn` on the project's store opened for writing, then close it. */
 function withWritable(root: string, fn: (memory: Memory) => void): void {
-  const opened = openMemory(memoryPath(root), "write");
+  const opened = openStoreForWrite(root);
   if (opened.status !== "open") throw new Error(`store is ${opened.status}`);
   try {
     fn(opened.memory);
@@ -1106,7 +1128,7 @@ describe("activity", () => {
       days: Record<string, number | string>[];
     };
     expect(days).toHaveLength(7);
-    const { date, costUsd, ...today } = days[6]!;
+    const { date: _date, costUsd, ...today } = days[6]!;
     expect(today).toEqual({
       digests: 2,
       observations: 2,
@@ -1179,7 +1201,7 @@ describe("updates", () => {
     );
     const root = registeredProject(home);
     const crankDir = path.join(root, ".crank");
-    saveConfig(crankDir, { ...loadConfig(crankDir), vendored_version: "0.0.1" });
+    saveConfig(crankDir, { ...loadConfig(crankDir), vendored_version: "0.0.1", name: "custom" });
     const dash = await startDashboard(home, ["--port", "0"], {
       env: { CRANK_RELEASE_URL: "http://example.test/r" },
     });
@@ -1201,9 +1223,29 @@ describe("updates", () => {
       error: null,
       auto: false,
       checkDaily: true,
-      behind: [{ root, name: path.basename(root), vendored: "0.0.1" }],
+      behind: [{ root, name: "custom", vendored: "0.0.1" }],
     });
     expect((await dash.get("/api/updates", { headers: { Cookie: "" } })).status).toBe(401);
+  }, 20_000);
+
+  test("GET /api/untouched answers the not-installed repos, behind every guard", async () => {
+    const home = makeCrankHome();
+    const day = 24 * 60 * 60 * 1000;
+    const older = {
+      root: tempDir("crank-older-"),
+      lastSeenMs: Date.now() - 2 * day,
+      sessions: ["s1"],
+    };
+    const newer = { root: tempDir("crank-newer-"), lastSeenMs: Date.now() - day, sessions: [] };
+    fs.writeFileSync(path.join(home, UNTOUCHED_FILE), JSON.stringify({ repos: [older, newer] }));
+    const dash = await startDashboard(home, ["--port", "0"]);
+    const res = await dash.get("/api/untouched");
+    expect([res.status, res.headers.get("content-type")]).toEqual([
+      200,
+      "application/json; charset=utf-8",
+    ]);
+    expect(await res.json()).toEqual({ repos: [newer, older] });
+    expect((await dash.get("/api/untouched", { headers: { Cookie: "" } })).status).toBe(401);
   }, 20_000);
 
   test("the server checks at start only when due and only in an installed copy", async () => {
@@ -1223,6 +1265,17 @@ describe("updates", () => {
     } finally {
       server.stop();
     }
+  }, 20_000);
+
+  test("a running dashboard answers the version current moved to as installed", async () => {
+    const { home, dash } = await installedDashboard("http://127.0.0.1:9", [], {
+      latest: { version: "1.1.0", tag: "v1.1.0", releasedAt: "2026-11-09T00:00:00Z" },
+      checkedAtMs: Date.now(),
+    });
+    const status = async () => (await (await dash.get("/api/updates")).json()) as UpdateStatus;
+    expect([(await status()).installed, (await status()).available]).toEqual(["1.0.0", true]);
+    makeInstalledCopy(home, "1.1.0");
+    expect([(await status()).installed, (await status()).available]).toEqual(["1.1.0", false]);
   }, 20_000);
 
   test("the dashboard startup prints the update notice once", async () => {

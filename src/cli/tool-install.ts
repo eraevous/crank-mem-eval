@@ -3,9 +3,11 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { errorMessage } from "../hooks/lib/config.ts";
+import { errorMessage, readJsonObject } from "../hooks/lib/config.ts";
+import { pidAlive } from "../hooks/lib/lock.ts";
 import { daemonAlive, readDaemonState } from "../hooks/lib/spool.ts";
 import { crankHome, ensureCrankHome } from "../hooks/lib/user-state.ts";
+import { TOKEN_FILE } from "./dashboard.ts";
 import { dashboardCurrent, installPackages } from "./setup.ts";
 import { CURRENT_LINK, releaseBase, VERSIONS_DIR, versionAt, versionsDir } from "./version.ts";
 
@@ -18,22 +20,11 @@ export const TARBALL = "crank-mem.tar.gz";
 /** `<crank home>/tool.lock` holds the pid of the install or update in progress. */
 export const TOOL_LOCK = "tool.lock";
 /** What a command prints when another process holds the tool lock. */
-export const TOOL_BUSY = "crank-mem: another install or update is running";
+const TOOL_BUSY = "crank-mem: another install or update is running";
 /** Where `self-install` links the command and `self-uninstall` looks for it, unless `--bin-dir` says otherwise. */
 export const DEFAULT_BIN_DIR = path.join(os.homedir(), ".local/bin");
 /** A version usable as a dir name under `versions/`, the same test install.sh applies. */
 const VERSION_NAME = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
-
-/** True unless signalling `pid` reports no such process; EPERM means it lives under another user. */
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 /** Creates the lock holding this pid; replaces a lock whose pid is dead or unreadable. */
 function takeLock(file: string): boolean {
@@ -57,7 +48,7 @@ function takeLock(file: string): boolean {
 }
 
 /** Runs `fn` holding `<crank home>/tool.lock`, or returns "locked" when a live process holds it. */
-export async function withToolLock<T>(fn: () => Promise<T>): Promise<T | "locked"> {
+async function withToolLock<T>(fn: () => Promise<T>): Promise<T | "locked"> {
   const file = path.join(ensureCrankHome(), TOOL_LOCK);
   if (!takeLock(file)) return "locked";
   try {
@@ -98,7 +89,7 @@ export function prepareVersion(dir: string): { ok: true } | { ok: false; detail:
 }
 
 /** Points `<crank home>/current` at `versions/<version>`; the rename means a reader never finds it missing. */
-export function activate(version: string): void {
+function activate(version: string): void {
   const link = path.join(crankHome(), CURRENT_LINK);
   const tmp = `${link}.${process.pid}.tmp`;
   fs.rmSync(tmp, { force: true });
@@ -158,12 +149,8 @@ async function download(url: string): Promise<Buffer> {
 
 /** The `version` in `<dir>/package.json` when it is a usable dir name, else null. */
 function releaseVersion(dir: string): string | null {
-  try {
-    const { version } = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
-    return typeof version === "string" && VERSION_NAME.test(version) ? version : null;
-  } catch {
-    return null;
-  }
+  const version = readJsonObject(path.join(dir, "package.json"))?.version;
+  return typeof version === "string" && VERSION_NAME.test(version) ? version : null;
 }
 
 /**
@@ -215,12 +202,16 @@ export async function fetchRelease(
 }
 
 /**
- * Removes every `versions/<v>` not in `keep` and not the version a live daemon runs;
+ * Removes every `versions/<v>` not in `keep` and not the version a live daemon or dashboard runs;
  * returns the removed versions. Dot entries, such as install.sh's downloads in progress, stay.
  */
 export function pruneVersions(keep: string[]): string[] {
   const daemon = daemonAlive() ? readDaemonState()?.version : undefined;
   const kept = new Set(typeof daemon === "string" ? [...keep, daemon] : keep);
+  const dashboard = readJsonObject(path.join(crankHome(), TOKEN_FILE));
+  if (typeof dashboard?.version === "string" && pidAlive(dashboard.pid as number)) {
+    kept.add(dashboard.version);
+  }
   let names: string[];
   try {
     names = fs.readdirSync(versionsDir());

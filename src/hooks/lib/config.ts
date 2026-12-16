@@ -9,17 +9,25 @@ export type Obj = Record<string, unknown>;
 export const isObj = (v: unknown): v is Obj =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-export const errorMessage = (err: unknown): string =>
-  err instanceof Error ? err.message : String(err);
+/** The JSON object in `file`; null when it is missing, unparsable or not an object (arrays included). */
+export function readJsonObject(file: string): Obj | null {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf-8"));
+    return isObj(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export { errorMessage } from "./wire.ts";
 
 export const CRANK_DIR = ".crank";
 export const CONFIG_FILE = "config.json";
 /** Per-checkout settings, kept out of git by .crank/.gitignore's `/*` line. */
 export const LOCAL_CONFIG_FILE = "config.local.json";
-export const MAX_FILE_SIZE_BYTES = 1024 * 1024;
+const MAX_FILE_SIZE_BYTES = 1024 * 1024;
 
-// Hidden paths (.git, .claude, .codex, .crank itself, …) are excluded by the
-// always-on dot rule in isExcluded, so only non-hidden names belong here.
+// Hidden names are excluded by isExcluded's dot rule.
 export const DEFAULT_EXCLUDES = [
   "node_modules",
   "dist",
@@ -37,7 +45,6 @@ export type CodexChoice = "skip" | "review" | "trust";
 export interface CrankConfig {
   version: number;
   excludes: string[];
-  max_files: number;
   max_file_size_bytes: number;
   /**
    * Cap on the session-start injection, in bytes. Claude Code caps
@@ -52,13 +59,16 @@ export interface CrankConfig {
   runtime: "bun" | "node";
   vendored_version: string;
   /**
-   * Absolute path to the crank-mem clone these hooks were vendored from, so a
-   * session start can compare versions and report drift (lib/drift.ts). Empty
+   * Absolute path to the crank-mem these hooks were vendored from: a clone or
+   * an installed copy's `current` link, so a session start can compare versions
+   * and report drift (lib/drift.ts). Empty
    * on installs predating the field; `upgrade` stamps it.
    */
   clone_root: string;
   /** The Codex choice init recorded; null on an install that recorded none. */
   codex: CodexChoice | null;
+  /** The project's name (`owner.ts` → `projectName`); null on an install that recorded none. */
+  name: string | null;
   /** Write a per-run JSONL trace to .crank/debug.log (off by default). */
   debug: boolean;
   /**
@@ -67,19 +77,12 @@ export interface CrankConfig {
    * cannot turn digests on for every checkout.
    */
   digest: boolean;
-  /**
-   * After a digest, let consolidation edit cerebrum.md (off by default). Local-only like
-   * `digest`. Before aegis/safety-fixes (see ATTRIBUTION.md), consolidation always followed a
-   * digest; it now needs its own switch, so turning digests on does not turn it on.
-   */
-  consolidate: boolean;
 }
 
 export function defaultConfig(): CrankConfig {
   return {
     version: 1,
     excludes: [...DEFAULT_EXCLUDES],
-    max_files: 500,
     max_file_size_bytes: MAX_FILE_SIZE_BYTES,
     injection_budget_bytes: 8192,
     adr_path: "docs/adr",
@@ -88,9 +91,9 @@ export function defaultConfig(): CrankConfig {
     vendored_version: "0.0.0",
     clone_root: "",
     codex: null,
+    name: null,
     debug: false,
     digest: false,
-    consolidate: false,
   };
 }
 
@@ -99,7 +102,7 @@ export function defaultConfig(): CrankConfig {
  * additions survive a round-trip; these are dropped instead, so a stale knob
  * that no longer governs anything doesn't linger in every installed config.
  */
-const LEGACY_KEYS = new Set(["injection_budget_tokens", "codex_trust_written"]);
+const LEGACY_KEYS = new Set(["injection_budget_tokens", "codex_trust_written", "max_files"]);
 
 const GIT_MODES: readonly CrankConfig["git"][] = ["commit", "ignore", "exclude"];
 const RUNTIMES: readonly CrankConfig["runtime"][] = ["bun", "node"];
@@ -112,77 +115,70 @@ const CODEX_CHOICES: readonly CodexChoice[] = ["skip", "review", "trust"];
  */
 export function loadConfig(crankDir: string): CrankConfig {
   const config = defaultConfig();
-  const local = loadLocal(crankDir);
-  config.digest = local.digest;
-  config.consolidate = local.consolidate;
-  let raw: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(crankDir, CONFIG_FILE), "utf-8"));
-    if (typeof parsed !== "object" || parsed === null) return config;
-    raw = parsed as Record<string, unknown>;
-  } catch {
-    return config;
-  }
+  config.digest = loadDigest(crankDir);
+  const raw = readRawConfig(crankDir);
+  if (raw === null) return config;
   for (const key of Object.keys(config) as (keyof CrankConfig)[]) {
     const value = raw[key];
-    if (value === undefined || key === "digest" || key === "consolidate" || key === "codex")
-      continue;
-    if (key === "excludes") {
-      if (Array.isArray(value) && value.every((v) => typeof v === "string"))
-        config.excludes = value;
-    } else if (key === "git") {
-      if (GIT_MODES.includes(value as CrankConfig["git"])) config.git = value as CrankConfig["git"];
-    } else if (key === "runtime") {
-      if (RUNTIMES.includes(value as CrankConfig["runtime"]))
-        config.runtime = value as CrankConfig["runtime"];
-    } else if (
-      typeof value === typeof config[key] &&
-      (typeof value !== "number" || (Number.isFinite(value) && value > 0))
-    ) {
-      (config as unknown as Record<string, unknown>)[key] = value;
-    }
+    if (value === undefined || key === "digest" || key === "codex" || key === "name") continue;
+    if (acceptedValue(key, value, config)) Object.assign(config, { [key]: value });
   }
-  // Installs before `codex` recorded only whether init wrote trust entries.
-  config.codex = CODEX_CHOICES.includes(raw.codex as CodexChoice)
-    ? (raw.codex as CodexChoice)
-    : raw.codex_trust_written === true
-      ? "trust"
-      : null;
-  for (const key of Object.keys(raw)) {
-    if (key in config || LEGACY_KEYS.has(key)) continue;
-    (config as unknown as Record<string, unknown>)[key] = raw[key];
-  }
+  config.codex = codexChoice(raw);
+  if (typeof raw.name === "string") config.name = raw.name;
+  carryUnknown(config, raw);
   return config;
 }
 
-/** The local-only switches from config.local.json; each is on only when it is exactly `true`. */
-function loadLocal(crankDir: string): { digest: boolean; consolidate: boolean } {
+/** config.json parsed; null when unreadable, invalid, or not an object (a top-level array passes). */
+function readRawConfig(crankDir: string): Record<string, unknown> | null {
   try {
-    const parsed: unknown = JSON.parse(
-      fs.readFileSync(path.join(crankDir, LOCAL_CONFIG_FILE), "utf-8"),
-    );
-    if (!isObj(parsed)) return { digest: false, consolidate: false };
-    return { digest: parsed.digest === true, consolidate: parsed.consolidate === true };
+    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(crankDir, CONFIG_FILE), "utf-8"));
+    if (typeof parsed !== "object" || parsed === null) return null;
+    return parsed as Record<string, unknown>;
   } catch {
-    return { digest: false, consolidate: false };
+    return null;
   }
 }
 
-export function saveConfig(crankDir: string, config: CrankConfig): void {
-  const { digest, consolidate, ...rest } = config;
-  const shared: Record<string, unknown> = { ...rest };
-  if (shared.codex === null) delete shared.codex;
-  fs.writeFileSync(path.join(crankDir, CONFIG_FILE), JSON.stringify(shared, null, 2) + "\n");
-  const local = path.join(crankDir, LOCAL_CONFIG_FILE);
-  // Only the switches that are on are written, so a digest-only file stays {"digest": true}.
-  const on: Record<string, true> = {};
-  if (digest) on.digest = true;
-  if (consolidate) on.consolidate = true;
-  if (Object.keys(on).length > 0) fs.writeFileSync(local, JSON.stringify(on, null, 2) + "\n");
-  else fs.rmSync(local, { force: true });
+/** Whether a known field's raw value has the shape the field expects. */
+function acceptedValue(key: keyof CrankConfig, value: unknown, config: CrankConfig): boolean {
+  if (key === "excludes") return Array.isArray(value) && value.every((v) => typeof v === "string");
+  if (key === "git") return GIT_MODES.includes(value as CrankConfig["git"]);
+  if (key === "runtime") return RUNTIMES.includes(value as CrankConfig["runtime"]);
+  return (
+    typeof value === typeof config[key] &&
+    (typeof value !== "number" || (Number.isFinite(value) && value > 0))
+  );
 }
 
-// ── Sensitive filter (always on, regardless of config) ──────────────────────
+/** Installs before `codex` recorded only whether init wrote trust entries. */
+function codexChoice(raw: Record<string, unknown>): CodexChoice | null {
+  if (CODEX_CHOICES.includes(raw.codex as CodexChoice)) return raw.codex as CodexChoice;
+  return raw.codex_trust_written === true ? "trust" : null;
+}
+
+/** Copy unknown keys through verbatim; `key in config` also drops inherited names such as `__proto__`. */
+function carryUnknown(config: CrankConfig, raw: Record<string, unknown>): void {
+  for (const key of Object.keys(raw)) {
+    if (key in config || LEGACY_KEYS.has(key)) continue;
+    Object.assign(config, { [key]: raw[key] });
+  }
+}
+
+function loadDigest(crankDir: string): boolean {
+  return readJsonObject(path.join(crankDir, LOCAL_CONFIG_FILE))?.digest === true;
+}
+
+export function saveConfig(crankDir: string, config: CrankConfig): void {
+  const { digest, ...rest } = config;
+  const shared: Record<string, unknown> = { ...rest };
+  if (shared.codex === null) delete shared.codex;
+  if (shared.name === null) delete shared.name;
+  fs.writeFileSync(path.join(crankDir, CONFIG_FILE), JSON.stringify(shared, null, 2) + "\n");
+  const local = path.join(crankDir, LOCAL_CONFIG_FILE);
+  if (digest) fs.writeFileSync(local, JSON.stringify({ digest: true }, null, 2) + "\n");
+  else fs.rmSync(local, { force: true });
+}
 
 const SENSITIVE_EXTENSIONS = new Set([
   ".pem",
@@ -200,7 +196,8 @@ const SENSITIVE_BASENAMES = new Set([".npmrc", ".netrc", ".htpasswd", ".pgpass"]
 
 /**
  * The filter as permission globs, for the read-only tools a consolidation run gets (ADR 0011).
- * The probed list matches isSensitiveFile under path.matchesGlob, except that it is case-sensitive.
+ * The probed list matches isSensitiveFile under path.matchesGlob apart from case, and Claude Code
+ * applies it regardless of case (ADR 0015).
  */
 export const SENSITIVE_GLOBS: readonly string[] = [
   ...[...SENSITIVE_BASENAMES].map((b) => `**/${b}`),
@@ -236,7 +233,7 @@ export function isExcluded(relPath: string, excludes: string[]): boolean {
   if (isSensitiveFile(basename)) return true;
   // Hidden paths — any dot-prefixed component (.claude/skills, .codex,
   // .github, .crank itself, .DS_Store) — are never indexed. Always on, like
-  // the sensitive filter: agent/tool config trees don't belong in the anatomy.
+  // the sensitive filter: agent/tool config trees don't belong in the code graph.
   if (parts.some((p) => p.startsWith("."))) return true;
   for (const pattern of excludes) {
     if (pattern.startsWith("*.")) {

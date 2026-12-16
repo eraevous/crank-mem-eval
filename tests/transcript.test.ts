@@ -36,6 +36,19 @@ const toolCall = (name: string, input: object, id = "toolu_x") => ({
   message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] },
 });
 const bashCall = (command: string) => toolCall("Bash", { command });
+/** One user record with a tool_result per id; `error` ids get `is_error: true`. */
+const toolResults = (ids: string[], error: string[] = []) => ({
+  type: "user",
+  message: {
+    role: "user",
+    content: ids.map((id) => ({
+      type: "tool_result",
+      tool_use_id: id,
+      content: "ok",
+      ...(error.includes(id) ? { is_error: true } : {}),
+    })),
+  },
+});
 
 describe("distill on the fixture transcript", () => {
   test("fixtures hold no home path and the expected text is ASCII, untrailed and at least 2,000 characters", () => {
@@ -92,6 +105,43 @@ describe("redaction and caps", () => {
     );
     expect(d.text).not.toContain("hh");
     expect(d.text).not.toContain("chars cut");
+  });
+
+  const resultOf = (text: string) => ({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "toolu_x", content: text }],
+    },
+  });
+  const distillCall = (call: object) =>
+    distill(writeTranscript([call, resultOf("VALUE=SENTINEL_X")]), null, 400_000).text;
+
+  test.each([
+    "cat .env|head",
+    "source .env;",
+    "grep KEY .env&&echo ok",
+    "cat<.env",
+    "cat .env>/dev/null",
+    "(cat .env)",
+    "echo $(cat .env)",
+    "echo `cat .env`",
+  ])("omits the result of a Bash read of a sensitive file joined to an operator: %s", (cmd) => {
+    const text = distillCall(bashCall(cmd));
+    expect(text).toContain("[sensitive file omitted]");
+    expect(text).not.toContain("SENTINEL_X");
+  });
+
+  test("omits the result of a notebook tool on a sensitive notebook path", () => {
+    const text = distillCall(toolCall("NotebookEdit", { notebook_path: "nb/credentials.ipynb" }));
+    expect(text).toContain("[sensitive file omitted]");
+    expect(text).not.toContain("SENTINEL_X");
+  });
+
+  test("keeps the result of a Bash read of a file whose name only contains env", () => {
+    const text = distillCall(bashCall("cat src/environment.ts"));
+    expect(text).toContain("VALUE=SENTINEL_X");
+    expect(text).not.toContain("[sensitive file omitted]");
   });
 });
 
@@ -156,6 +206,7 @@ describe("paths", () => {
       toolCall("NotebookEdit", { notebook_path: "nb.ipynb", new_source: "" }, "t3"),
       toolCall("Bash", { command: "cat src/b.ts src/c.ts" }, "t4"),
       toolCall("Read", { file_path: "/r/src/a.ts" }, "t5"),
+      toolResults(["t1", "t2", "t3", "t4", "t5"]),
     ]);
     expect(distill(file, null, 400_000).paths).toEqual([
       "/r/src/a.ts",
@@ -168,12 +219,86 @@ describe("paths", () => {
 
   test("leaves out paths from records at or before after, and from the record maxChars holds back", () => {
     const readOf = (p: string) => toolCall("Read", { file_path: p }, `read-${p}`);
-    const file = writeTranscript([readOf("a.ts"), userText("u"), readOf("b.ts")]);
-    expect(distill(file, pos(2), 400_000).paths).toEqual(["b.ts"]);
+    const results = toolResults(["read-a.ts", "read-b.ts"]);
+    const settled = writeTranscript([
+      readOf("a.ts"),
+      toolResults(["read-a.ts"]),
+      userText("u"),
+      readOf("b.ts"),
+      toolResults(["read-b.ts"]),
+    ]);
+    expect(distill(settled, pos(3), 400_000).paths).toEqual(["b.ts"]);
+    const file = writeTranscript([readOf("a.ts"), userText("u"), readOf("b.ts"), results]);
+    // a.ts's call lies before the delta but its result lands in it, so the delta names it too (and the first
+    // digest below named it already, since its result was in the file then): at least once, on the same authority.
+    expect(distill(file, pos(2), 400_000).paths).toEqual(["b.ts", "a.ts"]);
     const readText = `[TOOL_USE Read] ${JSON.stringify({ file_path: "a.ts" })}`;
     const d = distill(file, null, `${readText}\n\n[USER]\nu`.length); // admits records 1 and 2, not 3
     expect(d.next).toEqual(pos(2));
-    expect(d.paths).toEqual(["a.ts"]);
+    expect(d.paths).toEqual(["a.ts"]); // its result lies past the cut, in the file
+  });
+
+  test("a denied, errored or result-less call names no path", () => {
+    const file = writeTranscript([
+      toolCall("Read", { file_path: "ok.ts" }, "t1"),
+      toolCall("Read", { file_path: "denied.ts" }, "t2"),
+      toolCall("Bash", { command: "cat errored.ts" }, "t3"),
+      toolCall("Read", { file_path: "pending.ts" }, "t4"),
+      toolCall("Read", { file_path: "retried.ts" }, "t5"),
+      toolResults(["t1", "t2", "t3", "t5"], ["t2", "t3"]),
+      toolResults(["t5"], ["t5"]), // a second, failed result for the same id withdraws it
+    ]);
+    expect(distill(file, null, 400_000).paths).toEqual(["ok.ts"]);
+  });
+
+  test("a successful result in a sibling or subagent transcript does not qualify a call in this one", () => {
+    const call = toolCall("Read", { file_path: "elsewhere.ts" }, "t1");
+    const file = writeTranscript([call, userText("u")]);
+    const dir = path.dirname(file);
+    // Claude Code keeps a session's subagent transcripts beside it; another session sits next to it too.
+    const line = (r: object, n: number) => JSON.stringify({ ...pos(n), ...r }) + "\n";
+    fs.mkdirSync(path.join(dir, "s1", "subagents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "s1", "subagents", "agent-a.jsonl"),
+      line(toolResults(["t1"]), 1),
+    );
+    fs.writeFileSync(path.join(dir, "s2.jsonl"), line(toolResults(["t1"]), 1));
+    expect(distill(file, null, 400_000).paths).toEqual([]);
+    // The fixture does exercise eligibility: the same call with a result in this file is named.
+    fs.appendFileSync(file, line(toolResults(["t1"]), 3));
+    expect(distill(file, null, 400_000).paths).toEqual(["elsewhere.ts"]);
+  });
+
+  test("a call pending at one delta names its path in the delta that holds its successful result", () => {
+    const early = [
+      toolCall("Read", { file_path: "late.ts" }, "t1"),
+      toolCall("Read", { file_path: "refused.ts" }, "t2"),
+      toolCall("Read", { file_path: "done.ts" }, "t3"),
+      toolResults(["t3"]),
+    ];
+    const first = distill(writeTranscript(early), null, 400_000);
+    expect(first.paths).toEqual(["done.ts"]); // t1 and t2 are still pending
+    expect(first.next).toEqual(pos(4));
+    // A mid-session digest saved pos(4); t1 then succeeds and t2 is denied, past that position.
+    const later = writeTranscript([...early, toolResults(["t1", "t2"], ["t2"]), userText("u")]);
+    expect(distill(later, first.next, 400_000).paths).toEqual(["late.ts"]);
+  });
+
+  test("an invalid is_error, or a result whose id matches no call, qualifies nothing", () => {
+    const resultWith = (id: string, extra: object) => ({
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content: "ok", ...extra }],
+      },
+    });
+    const file = writeTranscript([
+      toolCall("Read", { file_path: "stringly.ts" }, "t1"),
+      toolCall("Read", { file_path: "unmatched.ts" }, "t2"),
+      resultWith("t1", { is_error: "false" }),
+      resultWith("t9", {}),
+    ]);
+    expect(distill(file, null, 400_000).paths).toEqual([]);
   });
 });
 

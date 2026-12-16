@@ -1,5 +1,4 @@
 import { cliVersion } from "./version.ts";
-import { agentChoices } from "../hooks/lib/agents.ts";
 
 // Every command's flags and usage line. main.ts checks a command's flags
 // against its entry before loading it, so `--help` and a mistyped flag never
@@ -7,7 +6,7 @@ import { agentChoices } from "../hooks/lib/agents.ts";
 // Flags kept out of `usage` exist for tests and stay unlisted.
 
 export interface CommandSpec {
-  /** The line in the command list; absent for the internal daemon and job. */
+  /** The line in the command list; absent for the internal daemon, job and graph-job. */
   summary?: string;
   usage: string;
   /** Flags that take the next argument as their value. */
@@ -23,9 +22,10 @@ export interface CommandSpec {
 export const COMMANDS = {
   init: {
     summary: "Wire hooks into this project and run the first scan",
-    usage: `Usage: crank-mem init [--yes] [--plan] [--agents ${agentChoices().join("|")}] [--git commit|ignore|exclude] [--adr <dir>] [--codex merge|skip] [--codex-trust write|skip] | --resume | --rollback`,
-    value: ["git", "adr", "codex", "codex-trust", "agents"],
-    bool: ["yes", "plan", "resume", "rollback"],
+    usage:
+      "Usage: crank-mem init [--yes] [--git commit|ignore|exclude] [--adr <dir>] [--codex merge|skip] [--codex-trust write|skip]",
+    value: ["git", "adr", "codex", "codex-trust"],
+    bool: ["yes"],
   },
   scan: { summary: "Full index rebuild", usage: "Usage: crank-mem scan", value: [], bool: [] },
   digest: {
@@ -34,23 +34,11 @@ export const COMMANDS = {
     value: [],
     bool: [],
   },
-  doctor: {
-    summary: "Check this machine and project for a broken or half-done install (read-only)",
-    usage: "Usage: crank-mem doctor",
-    value: [],
-    bool: [],
-  },
-  consolidate: {
-    summary: "Let consolidation edit cerebrum.md after each digest, or stop it (off by default)",
-    usage: "Usage: crank-mem consolidate on|off",
-    value: [],
-    bool: [],
-  },
   search: {
     summary: "Search stored memory by meaning or keyword",
     usage:
-      "Usage: crank-mem search <query> [--limit n] [--type t] [--since YYYY-MM-DD] [--file path] [--stale]",
-    value: ["limit", "type", "since", "file", "model-host"],
+      "Usage: crank-mem search <query> [--limit n] [--type t] [--since YYYY-MM-DD] [--file path] [--project name] [--stale]",
+    value: ["limit", "type", "since", "file", "project", "model-host"],
     bool: ["stale"],
     unknownIsText: true,
   },
@@ -78,6 +66,30 @@ export const COMMANDS = {
     value: [],
     bool: [],
   },
+  anatomy: {
+    summary: "List the project's files with a description and size",
+    usage: "Usage: crank-mem anatomy [<dir>] [--from <path>]",
+    value: ["from"],
+    bool: [],
+  },
+  callers: {
+    summary: "List the call sites of a function or method",
+    usage: "Usage: crank-mem callers [<file>] <symbol>",
+    value: [],
+    bool: [],
+  },
+  callees: {
+    summary: "List the calls a function or method makes",
+    usage: "Usage: crank-mem callees [<file>] <symbol>",
+    value: [],
+    bool: [],
+  },
+  impact: {
+    summary: "Show what calls a function, method or file, and what calls those",
+    usage: "Usage: crank-mem impact <file> | [<file>] <symbol> [--depth <1-3>]",
+    value: ["depth"],
+    bool: [],
+  },
   "restore-memory": {
     summary: "Put a memory.db snapshot back",
     usage: "Usage: crank-mem restore-memory [<file>]",
@@ -86,9 +98,9 @@ export const COMMANDS = {
   },
   setup: {
     summary: "Install packages, build the dashboard and download the local search model",
-    usage: "Usage: crank-mem setup [--core | --skip-dashboard] [--skip-model]",
+    usage: "Usage: crank-mem setup",
     value: ["model-host", "fetch-timeout-ms"],
-    bool: ["core", "skip-dashboard", "skip-model"],
+    bool: [],
   },
   stats: {
     summary: "Index coverage, memory health and Codex hook status",
@@ -151,6 +163,11 @@ export const COMMANDS = {
   job: {
     usage: "Usage: crank-mem job <stem> (internal: the daemon runs it)",
     value: ["run-timeout-ms", "consolidate-every-ms"],
+    bool: [],
+  },
+  "graph-job": {
+    usage: "Usage: crank-mem graph-job <root> (internal: the daemon runs it)",
+    value: [],
     bool: [],
   },
 } satisfies Record<string, CommandSpec>;

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readJsonObject } from "../hooks/lib/config.ts";
 import { crankHome } from "../hooks/lib/user-state.ts";
 
 /** Absolute path to the running crank-mem copy (repo root), symlinks resolved. */
@@ -13,12 +14,8 @@ export const CURRENT_LINK = "current";
 
 /** The version in `<root>/package.json`, "0.0.0" on any read or parse failure. */
 export function versionAt(root: string): string {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
-    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
+  const version = readJsonObject(path.join(root, "package.json"))?.version;
+  return typeof version === "string" ? version : "0.0.0";
 }
 
 /** Version of the running copy, from package.json. */
@@ -39,6 +36,16 @@ export function installedCopy(): boolean {
   }
 }
 
+/**
+ * The version in use: the `current` copy's for an installed copy, which a long-running
+ * process such as the dashboard may have been updated past, else the running clone's.
+ */
+export function currentVersion(): string {
+  if (!installedCopy()) return cliVersion();
+  const version = readJsonObject(path.join(crankHome(), CURRENT_LINK, "package.json"))?.version;
+  return typeof version === "string" ? version : cliVersion();
+}
+
 /** The root to record and start from: the stable `current` link for an installed copy, else the clone. */
 export function toolRoot(): string {
   return installedCopy() ? path.join(crankHome(), CURRENT_LINK) : REPO_ROOT;
@@ -47,12 +54,8 @@ export function toolRoot(): string {
 /** The release host's base URL: `CRANK_RELEASE_URL` when set, trailing `/` trimmed. */
 export function releaseBase(): string {
   return (
-    // crank-mem-eval: our own releases (none yet), never Chris Liva's: `self-update` must not
-    // switch a user of this line onto upstream's (see ATTRIBUTION.md).
-    (
-      process.env.CRANK_RELEASE_URL || "https://github.com/eraevous/crank-mem-eval/releases"
-    ).replace(/\/+$/, "")
-  );
+    process.env.CRANK_RELEASE_URL || "https://github.com/ChrisLiva/crank-mem/releases"
+  ).replace(/\/+$/, "");
 }
 
 /** True when version `a` is above `b`, compared as numeric `x.y.z`; a missing or non-numeric part reads as 0. */

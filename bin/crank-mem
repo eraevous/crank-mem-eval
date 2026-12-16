@@ -12,8 +12,11 @@ CLI="$DIR/../src/cli/main.ts"
 # runs code from) or any other CRANK_* setting. Naming an empty env file replaces the default set;
 # `--no-env-file` would be clearer but older bun (e.g. 1.2.14) ignores it. Node loads no .env
 # unless asked. (crank-mem-eval; Codex security reviews on PR #8.)
+# --config=/dev/null: bun otherwise reads `bunfig.toml` from the working directory, whose `preload`
+# runs a checkout's own script first (Codex P1 on Lydian#27). Keep the `=` form: bun 1.4.4 reads
+# `-c /dev/null` as a preload of `/dev/null`.
 if command -v bun >/dev/null 2>&1; then
-  exec bun --env-file=/dev/null "$CLI" "$@"
+  exec bun --config=/dev/null --env-file=/dev/null "$CLI" "$@"
 fi
 
 if command -v node >/dev/null 2>&1; then

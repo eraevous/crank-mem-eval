@@ -7,7 +7,7 @@ Project memory for coding agents: crank-mem records what a project's files conta
 ### Projects
 
 **Project memory**:
-Everything crank-mem keeps for a project: its anatomy, its cerebrum and its store.
+Everything crank-mem keeps for a project: its code graph, its cerebrum and its store.
 _Avoid_: Memory (unqualified), context, knowledge
 
 **Project**:
@@ -17,6 +17,10 @@ _Avoid_: Target project, repo, workspace
 **Checkout**:
 One working copy of a project, such as a teammate's copy or a linked worktree.
 _Avoid_: Clone, copy, worktree
+
+**Linked project**:
+Another installed project that this project's store names, so recall and citations reach it.
+_Avoid_: Linked repo, related project
 
 **Clone**:
 The copy of the crank-mem repository made by `git clone` and run from its own directory, used for development.
@@ -76,14 +80,34 @@ _Avoid_: Visible, shown
 A live experiment against an agent that establishes how it behaves, recorded in an ADR.
 _Avoid_: Spike, manual test
 
-### Anatomy
+### Code graph
+
+**Code graph**:
+The per-project SQLite store, `.crank/code.db`, of each indexable file's description, token size, symbols with their line ranges, the repo files it imports and its call sites; the hooks keep its file facts current, and the CLI and the daemon parse the rest.
+_Avoid_: Graph db, call index, the index
 
 **Anatomy**:
-The per-file record of a project: each indexed file's description, token size, symbols with their line ranges and the repo files it imports.
+The view `crank-mem anatomy` renders from the code graph: one entry per file with its description, token size and top-level symbols.
 _Avoid_: The index, anatomy index, file map
 
+**Call site**:
+One place in a file where code calls a name, recorded with its line, the symbol that contains it and the receiver it was called on.
+_Avoid_: Call, reference, usage
+
+**Caller/Callee**:
+A caller is the symbol whose body holds a call site; the callee is the symbol that site resolves to, or the bare name when it resolves to no single definition.
+_Avoid_: Parent and child, dependent and dependency
+
+**Graph list**:
+The observations reached through the code graph from a query's seed files and symbols: search ranks them beside its text and meaning lists. A file a query names by path passes its weight to the files it shares an import, namespace or resolved call with; a symbol it names passes its weight to the files of that symbol's resolved callers and callees.
+_Avoid_: Related list, neighbour search
+
+**Impact**:
+The callers of a symbol, their callers and so on to a depth, which `crank-mem impact` prints as a tree.
+_Avoid_: Blast radius, dependents
+
 **Indexable file**:
-A file that the anatomy may hold; binaries, lockfiles, tests and sensitive files are not.
+A file that the code graph may hold; binaries, lockfiles, paths a config excludes and sensitive files are not. Test files are indexable; they are left out only as candidates when a call resolves by a name defined once in the project.
 _Avoid_: Tracked file, source file
 
 **Sensitive file**:
@@ -91,11 +115,11 @@ A file that may hold secrets, which crank-mem never indexes and no setting can a
 _Avoid_: Secret file, private file
 
 **Scan**:
-A full rebuild of the anatomy from the project's files.
+A full pass that brings the code graph current: it records every indexable file and parses every file that awaits a parse, rebuilding a corrupt store.
 _Avoid_: Reindex, crawl
 
 **Refresh**:
-A time-limited pass that brings the anatomy in line with the files changed since the last one.
+A time-limited pass that brings the code graph's file facts in line with the files changed since the last one.
 _Avoid_: Rescan, sync, update
 
 **Churn**:
@@ -103,7 +127,7 @@ How often recent commits changed a file.
 _Avoid_: Activity, hotness
 
 **Active file**:
-A file the anatomy ranks first because an agent wrote it or its churn is high.
+A file the code graph ranks first because an agent wrote it or its churn is high.
 _Avoid_: Hot file, recent file
 
 ### Cerebrum
@@ -127,6 +151,10 @@ _Avoid_: Memory (unqualified), fact, note
 **Excerpt**:
 The part of the cerebrum that an injection carries when the whole does not fit.
 _Avoid_: Summary, slice
+
+**Citation**:
+A file path or basename in backticks inside a bullet, which the excerpts, consolidation and `stats` check on disk; the code graph only places a cited basename or partial path.
+_Avoid_: Reference, file link
 
 **Cerebrum archive**:
 The record of bullets that consolidation removed or replaced, each with its reason.
@@ -214,14 +242,10 @@ _Avoid_: Outdated, invalid, deleted
 
 **Stale**:
 Said only of an observation that carries a stale flag.
-_Avoid_: Stale anatomy (say behind), stale hooks (say drift), stale hash (say outdated)
-
-**Evidence**:
-The redacted, line-numbered contents of the cited files that consolidation is allowed to see, admitted only when the anatomy holds the file and its real path is inside the project.
-_Avoid_: Excerpt (that is the cerebrum's), context, sources
+_Avoid_: Stale code graph (say behind), stale hooks (say drift), stale hash (say outdated)
 
 **Consolidation**:
-The pass after a digest that checks pending proposals, stale flags and affected bullets against evidence from the files they cite, then edits the cerebrum. It runs only when switched on for a checkout.
+The pass after a digest that checks pending proposals, stale flags and affected bullets against the code, then edits the cerebrum.
 _Avoid_: Cleanup, compaction, merge
 
 **Upkeep**:
@@ -291,18 +315,6 @@ _Avoid_: Tracking mode
 **Registry**:
 The per-user list of projects that the dashboard shows and that `crank-mem upgrade --all` repairs.
 _Avoid_: Project list, index
-
-**Init journal**:
-The file init writes before its first change and deletes when done; one left behind marks an interrupted init, which `init --resume` finishes and `init --rollback` undoes.
-_Avoid_: Lock, checkpoint
-
-**Doctor**:
-The read-only check of a machine and project that names the command fixing each failure.
-_Avoid_: Health check (unqualified), status
-
-**Setup profile**:
-Which optional parts `setup` installed (the dashboard, the search model), kept per user so that `upgrade` respects it.
-_Avoid_: Install mode, tier
 
 **Dashboard**:
 The read-only local web page that shows each registered project's observations, curation, health and usage.
