@@ -1129,6 +1129,9 @@ describe("daemon graph jobs", () => {
         stdio: ["ignore", "pipe", "pipe"],
       });
       others.push(child);
+      // Drain the parsed-path lines: an unread stdout pipe fills and blocks the child's writes, so
+      // it never exits (on Linux, bun's socketpair filled before 300 paths were printed).
+      child.stdout!.resume();
       let err = "";
       child.stderr!.on("data", (chunk) => (err += chunk));
       return new Promise<{ code: number | null; err: string }>((resolve) =>
