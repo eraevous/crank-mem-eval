@@ -152,7 +152,7 @@ function printDataDir(crankDir: string, deleteCrank: boolean): void {
   if (left.length === 0) console.log("  deleted .crank/");
   else
     console.log(
-      `  deleted crank-mem's files from .crank/, kept what other tools wrote: ${left.join(", ")}`,
+      `  deleted crank-mem's files from .crank/, kept what other tools wrote: ${[...left].sort().join(", ")}`,
     );
 }
 
