@@ -15,8 +15,13 @@ hook asks the agent to keep memory. Advisory-only — hooks always exit 0.
 
 ### Install
 
+This line publishes no releases yet, so until it does the commands below find
+nothing to install; install from a clone instead (see "From a clone" under
+"For development"). The installer and `self-update` use this line's releases,
+never upstream's.
+
 ```sh
-curl -fsSL https://github.com/ChrisLiva/crank-mem/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/eraevous/crank-mem-eval/releases/latest/download/install.sh | sh
 cd <your project> && crank-mem init
 ```
 
@@ -31,7 +36,7 @@ dir to your shell's rc file when it is not on PATH. Pass flags after `sh -s --`:
 accepts every question:
 
 ```sh
-curl -fsSL https://github.com/ChrisLiva/crank-mem/releases/latest/download/install.sh | sh -s -- --to v0.12.0 --bin-dir ~/bin
+curl -fsSL https://github.com/eraevous/crank-mem-eval/releases/latest/download/install.sh | sh -s -- --to v0.12.0 --bin-dir ~/bin
 ```
 
 Run over an install from a clone, `self-install` replaces a `crank-mem` link

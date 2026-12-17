@@ -340,7 +340,7 @@ describe("self-update --check", () => {
     expect((state.error as string).length).toBeGreaterThan(0);
   }, 30_000);
 
-  test("with CRANK_RELEASE_URL unset, checks the GitHub releases URL", () => {
+  test("with CRANK_RELEASE_URL unset, checks this line's own GitHub releases URL, not upstream's", () => {
     const H = makeModelHome();
     makeInstalledCopy(H, "1.0.0");
     // A closed-port proxy keeps the check off the network.
@@ -354,8 +354,9 @@ describe("self-update --check", () => {
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "https://github.com/ChrisLiva/crank-mem/releases/latest/download/release.json",
+      "https://github.com/eraevous/crank-mem-eval/releases/latest/download/release.json",
     );
+    expect(result.stderr).not.toContain("ChrisLiva");
   }, 30_000);
 
   test("--auto and --check-daily write settings and change nothing else", async () => {

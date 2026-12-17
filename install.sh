@@ -5,7 +5,8 @@
 # CRANK_RELEASE_URL overrides the release host, CRANK_HOME the crank home.
 set -u
 
-BASE="${CRANK_RELEASE_URL:-https://github.com/ChrisLiva/crank-mem/releases}"
+# This line's own releases, never upstream's (see ATTRIBUTION.md).
+BASE="${CRANK_RELEASE_URL:-https://github.com/eraevous/crank-mem-eval/releases}"
 BASE="${BASE%/}"
 HOME_DIR="${CRANK_HOME:-$HOME/.crank}"
 TARBALL=crank-mem.tar.gz

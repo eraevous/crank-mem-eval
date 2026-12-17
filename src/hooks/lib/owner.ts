@@ -21,13 +21,38 @@ export function isInstalled(dir: string): boolean {
   return fs.existsSync(path.join(dir, CRANK_DIR, CONFIG_FILE));
 }
 
+/** A `.git` file's text is a one-line `gitdir:` pointer; anything larger is not one. */
+const GIT_FILE_MAX = 64 * 1024;
+
 function gitEntry(dir: string): "dir" | { file: string } | null {
   const dotGit = path.join(dir, ".git");
+  let fd: number;
   try {
     if (fs.statSync(dotGit).isDirectory()) return "dir";
-    return { file: fs.readFileSync(dotGit, "utf-8") };
+    // O_NONBLOCK: a `.git` FIFO with no writer would otherwise block this open (and a plain
+    // read) until a writer appears, hanging the hook; with it the open returns at once and
+    // fstat below refuses anything that is not a regular file.
+    fd = fs.openSync(dotGit, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   } catch {
     return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > GIT_FILE_MAX) return null;
+    const buf = Buffer.alloc(stat.size);
+    let off = 0;
+    while (off < stat.size) {
+      const n = fs.readSync(fd, buf, off, stat.size - off, off);
+      if (n === 0) break;
+      off += n;
+    }
+    return { file: buf.subarray(0, off).toString("utf-8") };
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {}
   }
 }
 

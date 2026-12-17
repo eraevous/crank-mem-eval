@@ -51,10 +51,14 @@ export function toolRoot(): string {
   return installedCopy() ? path.join(crankHome(), CURRENT_LINK) : REPO_ROOT;
 }
 
-/** The release host's base URL: `CRANK_RELEASE_URL` when set, trailing `/` trimmed. */
+/**
+ * The release host's base URL: `CRANK_RELEASE_URL` when set, trailing `/` trimmed. The default is
+ * this line's own releases (crank-mem-eval), never Chris Liva's: `self-update` and the daemon's
+ * auto-update must not switch a user of this line onto upstream's (see ATTRIBUTION.md).
+ */
 export function releaseBase(): string {
   return (
-    process.env.CRANK_RELEASE_URL || "https://github.com/ChrisLiva/crank-mem/releases"
+    process.env.CRANK_RELEASE_URL || "https://github.com/eraevous/crank-mem-eval/releases"
   ).replace(/\/+$/, "");
 }
 

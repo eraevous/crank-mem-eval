@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -228,6 +229,19 @@ describe("ownership", () => {
     expect(indexBytes(ws.storefront)).toBe(storefront);
     expect(untouchedRoots(fromScratch)).toBeNull();
   });
+
+  test("post-write is not held by a nested .git FIFO with no writer", () => {
+    // A `.git` that is neither a directory nor a regular file is no boundary: the walk passes it
+    // and the project above owns the path. Read naively, a FIFO blocks until a writer appears.
+    const root = makeCrankProject({ "sub/x.ts": "export const x = 1;\n" });
+    const fifo = spawnSync("mkfifo", [path.join(root, "sub", ".git")]);
+    expect(fifo.status).toBe(0);
+    const started = Date.now();
+    const result = postWrite(claudePostWrite(root, path.join(root, "sub/x.ts")), makeCrankHome());
+    expect(result).toMatchObject({ status: 0, stdout: "" });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(indexed(root)).toContain("sub/x.ts");
+  }, 20_000);
 
   test("Codex apply_patch routes Add, Update and Delete to the owner", () => {
     const ws = workspace();
