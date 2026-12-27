@@ -45,7 +45,7 @@ export function claudeSettingsFiles(
     : { wired: claudeLocal, other: claudeShared };
 }
 
-/** The file that holds a git mode's ignore block, or null: commit mode has none, and exclude mode needs a .git directory. */
+/** The file that holds a git mode's ignore block, or null: commit mode has none, and exclude mode needs an enclosing repository. */
 export function modeIgnoreFile(root: string, git: CrankConfig["git"]): string | null {
   if (git === "ignore") return installPaths(root).gitignore;
   if (git === "exclude") return gitExcludeFile(root);
@@ -55,18 +55,19 @@ export function modeIgnoreFile(root: string, git: CrankConfig["git"]): string | 
 /**
  * The info/exclude file of the repository holding `root`, or null outside any repository.
  *
- * Added in aegis/safety-fixes (see ATTRIBUTION.md). The old check required `.git` in `root`
- * itself, so exclude mode, the default, silently wrote nothing for a project in a monorepo
- * subdirectory, and .crank/.gitignore's allowlist then left cerebrum.md, anatomy-index.json and
- * the rest committable in the enclosing repository. The ignore line `.crank/` is unanchored, so
- * the enclosing repository's exclude file covers a project at any depth. A `.git` file (worktree
- * or submodule) is resolved by git itself.
+ * Added in our line (see ATTRIBUTION.md): requiring `.git` in `root` itself made exclude mode,
+ * the default, write nothing for a project in a monorepo subdirectory, leaving `.crank/`
+ * committable in the enclosing repository. The ignore line `.crank/` is unanchored, so the
+ * enclosing repository's exclude file covers a project at any depth. A `.git` file (worktree or
+ * submodule) is resolved by git itself.
  */
-export function gitExcludeFile(root: string): string | null {
+function gitExcludeFile(root: string): string | null {
   const dotGit = path.join(root, ".git");
   try {
     if (fs.statSync(dotGit).isDirectory()) return path.join(dotGit, "info", "exclude");
-  } catch {}
+  } catch {
+    // No .git here: ask git about an enclosing repository below.
+  }
   if (!insideGitRepo(root)) return null;
   const r = spawnSync("git", ["rev-parse", "--git-path", "info/exclude"], {
     cwd: root,

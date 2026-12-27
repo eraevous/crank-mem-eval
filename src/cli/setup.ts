@@ -3,8 +3,8 @@ import * as path from "node:path";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { embed, EMBED_MODEL, modelPresent, modelsDir } from "../daemon/embedder.ts";
 import { errorMessage } from "../hooks/lib/config.ts";
-import { crankHome, ensureCrankHome } from "../hooks/lib/user-state.ts";
-import { parseArgs, positive } from "./args.ts";
+import { ensureCrankHome } from "../hooks/lib/user-state.ts";
+import { parseArgs, positive, stringFlag } from "./args.ts";
 import { COMMANDS } from "./commands.ts";
 import { cliVersion, installedCopy, REPO_ROOT } from "./version.ts";
 import { printUpdateNotice } from "./updates.ts";
@@ -26,33 +26,6 @@ export function dashboardCurrent(distDir: string, version: string): boolean {
   } catch {
     return false;
   }
-}
-
-// ── Setup profile (aegis/safety-fixes; see ATTRIBUTION.md) ─────────────────────────────────
-// `setup` can leave out the dashboard and the search model (`--core`, `--skip-dashboard`,
-// `--skip-model`), so a one-command install can stay small. The choice is kept per user in
-// <crank home>/setup.json so that `upgrade` does not rebuild a dashboard nobody asked for. A
-// missing or unreadable file means the pre-existing behaviour: both parts on.
-
-export const SETUP_PROFILE_FILE = "setup.json";
-export type SetupProfile = { dashboard: boolean; model: boolean };
-
-export function readSetupProfile(): SetupProfile {
-  try {
-    const raw: unknown = JSON.parse(
-      fs.readFileSync(path.join(crankHome(), SETUP_PROFILE_FILE), "utf-8"),
-    );
-    if (typeof raw === "object" && raw !== null) {
-      const r = raw as Record<string, unknown>;
-      return { dashboard: r.dashboard !== false, model: r.model !== false };
-    }
-  } catch {}
-  return { dashboard: true, model: true };
-}
-
-function writeSetupProfile(profile: SetupProfile): void {
-  const home = ensureCrankHome();
-  fs.writeFileSync(path.join(home, SETUP_PROFILE_FILE), JSON.stringify(profile, null, 2) + "\n");
 }
 
 export type InstallResult = { ok: true; tool: "bun" | "npm" } | { ok: false; detail: string };
@@ -99,7 +72,7 @@ export function installPackages(dir: string, opts: { production?: boolean } = {}
       );
 }
 
-/** Builds the dashboard into `dist/` and stamps it with this clone's version. */
+/** Builds the dashboard into `dist/` and stamps it with the running crank-mem's version. */
 function buildDashboard(): InstallResult {
   const built = runTool(dashboardDir(), ["run", "build"], ["run", "build"]);
   if (!built.ok) return built;
@@ -154,13 +127,8 @@ export async function ensureModel(opts: {
 export async function run(args: string[]): Promise<number> {
   printUpdateNotice();
   const { flags } = parseArgs(args, COMMANDS.setup.value);
-  const host = typeof flags["model-host"] === "string" ? flags["model-host"] : undefined;
+  const host = stringFlag(flags["model-host"]) ?? undefined;
   const fetchTimeoutMs = positive(flags["fetch-timeout-ms"], 0) || undefined;
-  const core = flags.core === true;
-  const profile: SetupProfile = {
-    dashboard: !(core || flags["skip-dashboard"] === true),
-    model: !(core || flags["skip-model"] === true),
-  };
   const fromInstalledCopy = installedCopy();
 
   const installed = installPackages(REPO_ROOT, { production: fromInstalledCopy });
@@ -169,12 +137,8 @@ export async function run(args: string[]): Promise<number> {
     return 1;
   }
   console.log(`crank-mem: installed packages with ${installed.tool}`);
-  writeSetupProfile(profile);
 
-  // An installed copy ships its dashboard build; a clone builds it unless the profile leaves it out.
-  if (!profile.dashboard) {
-    console.log("crank-mem: skipped the dashboard (run `crank-mem setup` to add it)");
-  } else if (!fromInstalledCopy) {
+  if (!fromInstalledCopy) {
     const dashboard = setUpDashboard();
     if (dashboard.installedWith) {
       console.log(`crank-mem: installed dashboard packages with ${dashboard.installedWith}`);
@@ -186,13 +150,6 @@ export async function run(args: string[]): Promise<number> {
     console.log("crank-mem: built the dashboard");
   }
 
-  ensureCrankHome();
-  if (!profile.model) {
-    console.log(
-      "crank-mem: skipped the search model; search falls back to keywords (run `crank-mem setup` to add it)",
-    );
-    return 0;
-  }
   const model = await ensureModel({ host, fetchTimeoutMs });
   if (!model.ok) {
     console.error(`crank-mem: could not download the model (${model.detail})`);

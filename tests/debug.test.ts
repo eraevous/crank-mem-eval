@@ -2,20 +2,37 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { makeCrankProject, runHook, enableDebugConfig, readDebugLog } from "./helpers.ts";
-import { claudeSessionStart, claudePostWrite } from "./fixtures/payloads.ts";
-import { loadIndex } from "../src/hooks/lib/store.ts";
+import {
+  makeCrankProject,
+  makeCrankHome,
+  runHook,
+  enableDebugConfig,
+  readDebugLog,
+} from "./helpers.ts";
+import {
+  claudeSessionStart,
+  claudePostWrite,
+  claudePostRead,
+  claudeSessionEnd,
+  claudeStop,
+  claudeSubagentStart,
+  codexApplyPatch,
+} from "./fixtures/payloads.ts";
+import { openCodeDb } from "../src/hooks/lib/code-db.ts";
 
 const SESSION_START = "src/hooks/session-start.ts";
 const POST_WRITE = "src/hooks/post-write.ts";
 const THROWING = "tests/fixtures/throwing-hook.ts";
 
-/** Hold the index lock so the next writer times out (fresh, live-pid body). */
-function holdLock(root: string): void {
-  fs.writeFileSync(
-    path.join(root, ".crank/anatomy-index.lock"),
-    JSON.stringify({ pid: process.pid, hostname: os.hostname(), acquiredAt: Date.now() + 60_000 }),
-  );
+/** Hold code.db's write lock so the next writer times out; returns the release. */
+function holdStore(root: string): () => void {
+  const opened = openCodeDb(root, "write");
+  expect(opened.status).toBe("open");
+  opened.db!.exec("BEGIN IMMEDIATE");
+  return () => {
+    opened.db!.exec("ROLLBACK");
+    opened.db!.close();
+  };
 }
 
 describe("debug logging (black-box)", () => {
@@ -34,7 +51,7 @@ describe("debug logging (black-box)", () => {
     }
 
     // Session start records the refresh counters and the injection size.
-    const refresh = records[0]!.events.find((e: any) => e.event === "refresh");
+    const refresh = records[0]!.events.find((e: any) => e.event === "graph-refresh");
     expect(refresh.added).toBe(2);
     expect(refresh.removed).toBe(0);
     expect(refresh.partial).toBe(false);
@@ -45,10 +62,52 @@ describe("debug logging (black-box)", () => {
     // Session start never reads journal.md, so the event carries no journal counts.
     expect(Object.keys(injected).filter((k) => k.startsWith("journal"))).toEqual([]);
 
-    // A lock taken without contention commits and is not logged as a wait.
+    // A write lands in code.db.
     const writeEvents = records[1]!.events;
-    expect(writeEvents.find((e: any) => e.event === "reindex").committed).toBe(true);
-    expect(writeEvents.some((e: any) => e.event === "lock-waited")).toBe(false);
+    expect(writeEvents.find((e: any) => e.event === "reindex")).toMatchObject({ paths: ["a.ts"] });
+  });
+
+  test("a payload without cwd finds the project from the process cwd, and every hook logs a record", () => {
+    const root = makeCrankProject({ "a.ts": "const a = 1;" });
+    enableDebugConfig(root);
+    const transcript = path.join(root, "t.jsonl");
+    const hooks: Array<[string, object]> = [
+      ["session-start", claudeSessionStart(root)],
+      ["subagent-start", claudeSubagentStart(root)],
+      ["post-write", claudePostWrite(root, "a.ts")],
+      ["post-read", claudePostRead(root, "a.ts", transcript)],
+      ["stop", claudeStop(root)],
+      ["session-end", claudeSessionEnd(root, transcript)],
+    ];
+    for (const [hook, payload] of hooks) {
+      const { cwd: _, ...withoutCwd } = payload as Record<string, unknown>;
+      const run = runHook(`src/hooks/${hook}.ts`, JSON.stringify(withoutCwd), root);
+      expect(run.status).toBe(0);
+    }
+    const records = readDebugLog(root);
+    expect(records.map((r) => r.hook)).toEqual(hooks.map(([hook]) => hook));
+    for (const r of records) expect(r.ok).toBe(true);
+  });
+
+  test("a cwd outside any project leaves stop, session-end, post-write and post-read silent", () => {
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "crank-bare-"));
+    const home = makeCrankHome();
+    const transcript = path.join(bare, "t.jsonl");
+    const hooks: Array<[string, object]> = [
+      ["stop", claudeStop(bare)],
+      ["session-end", claudeSessionEnd(bare, transcript)],
+      ["post-write", claudePostWrite(bare, "a.ts")],
+      ["post-read", claudePostRead(bare, "a.ts", transcript)],
+    ];
+    for (const [hook, payload] of hooks) {
+      const run = runHook(`src/hooks/${hook}.ts`, JSON.stringify(payload), bare, {
+        CRANK_HOME: home,
+      });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toBe("");
+    }
+    expect(fs.existsSync(path.join(home, "spool"))).toBe(false);
   });
 
   test("CRANK_DEBUG=1 enables logging when config says off", () => {
@@ -77,20 +136,33 @@ describe("debug logging (black-box)", () => {
     expect(raw).toContain("<redacted>");
     expect(raw).not.toContain(".env");
     expect(raw).not.toContain("hunter2");
-    expect(loadIndex(path.join(root, ".crank")).files[".env"]).toBeUndefined();
+    const opened = openCodeDb(root, "read");
+    expect(opened.status).toBe("open");
+    try {
+      expect(opened.db!.prepare("SELECT path FROM files WHERE path = '.env'").all()).toEqual([]);
+    } finally {
+      opened.db!.close();
+    }
   });
 
-  test("post-write under a held lock: exit 0, records the timeout and committed=false", () => {
+  test("post-write under a held code.db: exit 0, records the skip and no reindex", () => {
     const root = makeCrankProject({ "a.ts": "const a = 1;" });
     enableDebugConfig(root);
-    holdLock(root);
+    runHook(SESSION_START, JSON.stringify(claudeSessionStart(root)));
+    const release = holdStore(root);
+    try {
+      const run = runHook(POST_WRITE, JSON.stringify(claudePostWrite(root, "a.ts")));
+      expect(run.status).toBe(0);
+    } finally {
+      release();
+    }
 
-    const run = runHook(POST_WRITE, JSON.stringify(claudePostWrite(root, "a.ts")));
-    expect(run.status).toBe(0);
-
-    const events = readDebugLog(root)[0]!.events;
-    expect(events.some((e: any) => e.event === "lock-timeout")).toBe(true);
-    expect(events.find((e: any) => e.event === "reindex").committed).toBe(false);
+    const events = readDebugLog(root)[1]!.events;
+    expect(events.find((e: any) => String(e.event).startsWith("graph"))).toMatchObject({
+      event: "graph-skip",
+      status: "busy",
+    });
+    expect(events.some((e: any) => e.event === "reindex")).toBe(false);
   });
 
   test("a throwing hook body: exit 0, stderr message, full stack in the log", () => {
@@ -129,24 +201,31 @@ describe("debug logging (black-box)", () => {
       });
       // The directory reaches the log without any filename.
       expect(fs.readFileSync(path.join(root, ".crank/debug.log"), "utf-8")).not.toContain(".env");
-      expect(fs.existsSync(path.join(root, ".crank/anatomy-index.json"))).toBe(false);
+      expect(fs.existsSync(path.join(root, ".crank/code.db"))).toBe(false);
     });
 
-    test("a write under .crank/: crank-internal, and the index lock is never taken", () => {
+    test("a write under .crank/: crank-internal, and the store is never opened", () => {
       const root = makeCrankProject({ "a.ts": "const a = 1;" });
       enableDebugConfig(root);
-      // A held lock would stall any writer — reaching it at all is the failure.
-      holdLock(root);
-
-      const run = runHook(POST_WRITE, JSON.stringify(claudePostWrite(root, ".crank/cerebrum.md")));
-      expect(run.status).toBe(0);
-      expect(run.stdout).toBe("");
-
-      const events = readDebugLog(root)[0]!.events;
+      // A held store would stall any writer — reaching it at all is the failure.
+      runHook(SESSION_START, JSON.stringify(claudeSessionStart(root)));
+      const release = holdStore(root);
+      let events: any[];
+      try {
+        const run = runHook(
+          POST_WRITE,
+          JSON.stringify(claudePostWrite(root, ".crank/cerebrum.md")),
+        );
+        expect(run.status).toBe(0);
+        expect(run.stdout).toBe("");
+        events = readDebugLog(root)[1]!.events;
+      } finally {
+        release();
+      }
       expect(events.find((e: any) => e.event === "no-write-ops")).toMatchObject({
         reason: "crank-internal",
       });
-      expect(events.some((e: any) => e.event === "lock-timeout")).toBe(false);
+      expect(events.some((e: any) => String(e.event).startsWith("graph"))).toBe(false);
       expect(events.some((e: any) => e.event === "reindex")).toBe(false);
     });
 
@@ -158,6 +237,38 @@ describe("debug logging (black-box)", () => {
       const run = runHook(POST_WRITE, JSON.stringify(payload));
       expect(run.status).toBe(0);
       expect(noOps(root)).toMatchObject({ tool: "Write", reason: "no-path" });
+    });
+
+    test("a write to the project root itself: owner-root, with the root", () => {
+      const root = makeCrankProject({ "a.ts": "const a = 1;" });
+      enableDebugConfig(root);
+
+      const run = runHook(POST_WRITE, JSON.stringify(claudePostWrite(root, root)));
+      expect(run.status).toBe(0);
+      expect(noOps(root)).toMatchObject({ tool: "Write", reason: "owner-root", dir: root });
+    });
+
+    test("an apply_patch whose every path is unindexable reports its first skip", () => {
+      const root = makeCrankProject({ "a.ts": "const a = 1;" });
+      enableDebugConfig(root);
+      const patch = [
+        "*** Begin Patch",
+        "*** Update File: .crank/cerebrum.md",
+        "+x",
+        `*** Add File: ${path.join(os.tmpdir(), "elsewhere", "b.ts")}`,
+        "+y",
+        "*** End Patch",
+      ].join("\n");
+
+      const run = runHook(POST_WRITE, JSON.stringify(codexApplyPatch(root, patch)));
+      expect(run.status).toBe(0);
+      expect(noOps(root)).toMatchObject({ tool: "apply_patch", reason: "crank-internal" });
+
+      const headerless = "*** Begin Patch\n+z\n*** End Patch";
+      expect(runHook(POST_WRITE, JSON.stringify(codexApplyPatch(root, headerless))).status).toBe(0);
+      expect(
+        readDebugLog(root)[1]!.events.find((e: any) => e.event === "no-write-ops"),
+      ).toMatchObject({ tool: "apply_patch", reason: "no-path" });
     });
 
     test("a tool the hook does not handle: unhandled-tool", () => {
@@ -180,7 +291,7 @@ describe("debug logging (black-box)", () => {
     const run = runHook(SESSION_START, JSON.stringify(claudeSessionStart(root)));
     expect(run.status).toBe(0);
     expect(JSON.parse(run.stdout).hookSpecificOutput.additionalContext).toContain(
-      "`.crank/anatomy.md` indexes 1 file(s)",
+      "## crank-mem (project memory)",
     );
   });
 

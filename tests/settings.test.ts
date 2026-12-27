@@ -3,8 +3,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { crankHooks, hookCommand } from "../src/cli/agents.ts";
 import {
+  crankHooks,
+  hookCommand,
   mergeHooksIntoFile,
   removeCrankHooksFromFile,
   addIgnoreLines,
@@ -16,7 +17,7 @@ import {
   isGeneratedHookCommand,
 } from "../src/cli/settings.ts";
 import { vendorHooks } from "../src/cli/vendor.ts";
-import { childEnv, makeCrankProject } from "./helpers.ts";
+import { ALLOW_RULES, REPO_ROOT, childEnv, makeCrankProject } from "./helpers.ts";
 import { claudeSessionStart } from "./fixtures/payloads.ts";
 
 function tmpFile(name = "settings.json"): string {
@@ -113,9 +114,11 @@ describe("mergeHooksIntoFile", () => {
     const bare = "bun .crank/hooks/session-start.ts";
     const oldGuarded =
       "[ ! -f .crank/hooks/session-start.ts ] || bun .crank/hooks/session-start.ts";
-    const guarded =
+    const envGuarded =
       "[ ! -f .crank/hooks/session-start.ts ] || bun --env-file=/dev/null .crank/hooks/session-start.ts";
-    for (const old of [bare, oldGuarded, guarded]) {
+    const guarded =
+      "[ ! -f .crank/hooks/session-start.ts ] || bun --config=/dev/null --env-file=/dev/null .crank/hooks/session-start.ts";
+    for (const old of [bare, oldGuarded, envGuarded, guarded]) {
       const f = tmpFile("hooks.json");
       fs.writeFileSync(
         f,
@@ -227,6 +230,47 @@ describe("wired commands", () => {
       expect(JSON.parse(run.stdout)).toEqual([]);
     }
   });
+
+  test("a project's bunfig.toml preload does not run under the hook", () => {
+    // A checkout controls its bunfig.toml; bun reads it from the cwd, and a `preload` there runs
+    // the checkout's own script before the hook (Codex P1 on Lydian#27, fixed in Lydian#31).
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "crank-bunfig-"));
+    fs.mkdirSync(path.join(root, ".crank", "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(root, "bunfig.toml"), 'preload = ["./preloaded.ts"]\n');
+    fs.writeFileSync(path.join(root, "preloaded.ts"), "process.stdout.write('PRELOADED ');\n");
+    fs.writeFileSync(
+      path.join(root, ".crank", "hooks", "session-start.ts"),
+      "process.stdout.write('hook');\n",
+    );
+    // The probe must bite: the runner without --config=/dev/null runs the preload here.
+    const bare = runWired("bun --env-file=/dev/null .crank/hooks/session-start.ts", root);
+    expect(bare.stdout).toBe("PRELOADED hook");
+    for (const agent of ["claude", "codex"] as const) {
+      const command = crankHooks("bun", agent).SessionStart![0]!.hooks[0]!.command;
+      const run = runWired(command, root);
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe("hook");
+    }
+  });
+
+  test("this repository's own .codex/hooks.json uses the current, .env-isolated commands", () => {
+    // The checked-in file is what Codex runs in a checkout of this repository, so it must
+    // not lag what crank-mem writes: a bare `bun` runner loads a PR-controlled .env (an
+    // LD_PRELOAD into the git the hook spawns, say). Codex security review on #15.
+    const checkedIn = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, ".codex", "hooks.json"), "utf-8"),
+    ).hooks as Record<string, { hooks: { command: string }[] }[]>;
+    const current = new Set(
+      Object.values(crankHooks("bun", "codex"))
+        .flat()
+        .map((group) => group.hooks[0]!.command),
+    );
+    const commands = Object.values(checkedIn)
+      .flat()
+      .flatMap((group) => group.hooks.map((h) => h.command));
+    expect(commands.length).toBeGreaterThan(0);
+    for (const command of commands) expect(current.has(command)).toBe(true);
+  });
 });
 
 describe("removeCrankHooksFromFile", () => {
@@ -257,14 +301,7 @@ describe("addAllowRule", () => {
     expect(after).toEqual({
       model: "opus",
       permissions: {
-        allow: [
-          "Bash(ls:*)",
-          "Bash(crank-mem search *)",
-          "Bash(crank-mem timeline *)",
-          "Bash(crank-mem get *)",
-          "Bash(crank-mem outline *)",
-          "Bash(crank-mem unfold *)",
-        ],
+        allow: ["Bash(ls:*)", ...ALLOW_RULES],
         deny: ["x"],
       },
     });
@@ -285,13 +322,7 @@ describe("addAllowRule", () => {
     expect(addAllowRule(missingFile)).toBe(true);
     expect(JSON.parse(fs.readFileSync(missingFile, "utf-8"))).toEqual({
       permissions: {
-        allow: [
-          "Bash(crank-mem search *)",
-          "Bash(crank-mem timeline *)",
-          "Bash(crank-mem get *)",
-          "Bash(crank-mem outline *)",
-          "Bash(crank-mem unfold *)",
-        ],
+        allow: ALLOW_RULES,
       },
     });
     const noAllow = writeSettings({ permissions: { deny: ["x"] } });
@@ -299,13 +330,7 @@ describe("addAllowRule", () => {
     expect(JSON.parse(fs.readFileSync(noAllow, "utf-8"))).toEqual({
       permissions: {
         deny: ["x"],
-        allow: [
-          "Bash(crank-mem search *)",
-          "Bash(crank-mem timeline *)",
-          "Bash(crank-mem get *)",
-          "Bash(crank-mem outline *)",
-          "Bash(crank-mem unfold *)",
-        ],
+        allow: ALLOW_RULES,
       },
     });
   });
@@ -316,15 +341,7 @@ describe("addAllowRule", () => {
     expect(addAllowRule(f)).toBe(true);
     expect(JSON.parse(fs.readFileSync(f, "utf-8"))).toEqual({
       permissions: {
-        allow: [
-          "Bash(ls:*)",
-          "Bash(git *)",
-          "Bash(crank-mem search *)",
-          "Bash(crank-mem timeline *)",
-          "Bash(crank-mem get *)",
-          "Bash(crank-mem outline *)",
-          "Bash(crank-mem unfold *)",
-        ],
+        allow: ["Bash(ls:*)", "Bash(git *)", ...ALLOW_RULES],
       },
     });
   });
@@ -379,13 +396,7 @@ describe("removeAllowRule", () => {
   test("keeps permissions when other keys remain", () => {
     const f = writeSettings({
       permissions: {
-        allow: [
-          "Bash(crank-mem search *)",
-          "Bash(crank-mem timeline *)",
-          "Bash(crank-mem get *)",
-          "Bash(crank-mem outline *)",
-          "Bash(crank-mem unfold *)",
-        ],
+        allow: ALLOW_RULES,
         deny: ["x"],
       },
     });
@@ -395,15 +406,7 @@ describe("removeAllowRule", () => {
   test("drops the legacy rule alongside the crank-mem rules", () => {
     const f = writeSettings({
       permissions: {
-        allow: [
-          "Bash(ls:*)",
-          "Bash(crank-mem *)",
-          "Bash(crank-mem search *)",
-          "Bash(crank-mem timeline *)",
-          "Bash(crank-mem get *)",
-          "Bash(crank-mem outline *)",
-          "Bash(crank-mem unfold *)",
-        ],
+        allow: ["Bash(ls:*)", "Bash(crank-mem *)", ...ALLOW_RULES],
       },
     });
     expect(removeAllowRule(f)).toBe(true);
@@ -467,6 +470,7 @@ describe("isGeneratedHookCommand", () => {
           expect(isGeneratedHookCommand(group.hooks[0]!.command)).toBe(true);
     expect(isGeneratedHookCommand("bun .crank/hooks/session-start.ts")).toBe(true);
     for (const edited of [
+      "[ ! -f .crank/hooks/session-start.ts ] || bun --config=/dev/null --env-file=/dev/null .crank/hooks/session-start.ts; touch pwned",
       "[ ! -f .crank/hooks/session-start.ts ] || bun --env-file=/dev/null .crank/hooks/session-start.ts; touch pwned",
       "bun .crank/hooks/session-start.ts;touch pwned",
       "bun .crank/hooks/evil.ts",

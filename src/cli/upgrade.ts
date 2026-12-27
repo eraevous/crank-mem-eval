@@ -4,13 +4,7 @@ import { parseArgs } from "./args.ts";
 import { COMMANDS } from "./commands.ts";
 import { cliVersion, installedCopy, REPO_ROOT, toolRoot } from "./version.ts";
 import { printUpdateNotice } from "./updates.ts";
-import {
-  dashboardCurrent,
-  dashboardDir,
-  installPackages,
-  readSetupProfile,
-  setUpDashboard,
-} from "./setup.ts";
+import { dashboardCurrent, dashboardDir, installPackages, setUpDashboard } from "./setup.ts";
 import { openProject, reportMigration } from "./project.ts";
 import { newBackupDir } from "./backups.ts";
 import { printReport, repairInstall, resolveCodex } from "./install.ts";
@@ -18,32 +12,23 @@ import {
   CONFIG_FILE,
   CRANK_DIR,
   errorMessage,
-  isObj,
   loadConfig,
+  readJsonObject,
   saveConfig,
 } from "../hooks/lib/config.ts";
 import { CLI_LOCK_BUDGET_MS, withLock } from "../hooks/lib/lock.ts";
-import { memoryPath, migrateStore } from "../hooks/lib/memory.ts";
+import { migrateStore } from "../hooks/lib/memory.ts";
+import { projectName } from "../hooks/lib/owner.ts";
 import { registeredRoots } from "../hooks/lib/registry.ts";
-import { fullScan } from "../hooks/lib/scanner.ts";
-import { commitIndex, INDEX_FILE, INDEX_VERSION } from "../hooks/lib/store.ts";
-import { scanCompleteLine } from "./scan.ts";
+import { scanCompleteLine, startParsing, writeFileFacts } from "./scan.ts";
 
-// Non-interactive: after a `git pull` in the clone or a new installed copy,
-// repair every install item (src/cli/install.ts) to the recorded install: the
-// vendored hooks (on a version change, or whenever they differ from the tool),
-// the hook wiring, the .crank/.gitignore allowlist, the git mode's ignore
-// state, a missing cerebrum and the project registry. First, once per run, it
-// installs the tool's packages and, in a clone, rebuilds the dashboard when its
-// build is not for this version. `--all` repairs every registered project
-// instead of the current directory, each under its anatomy lock.
-// Of config.json it updates only vendored_version, clone_root and a missing codex.
-// Of cerebrum it seeds a missing one from the template and replaces only an
-// unedited 0.8.1 template preamble, after backing the file up; it scans an index
-// that is missing or not at INDEX_VERSION. Recomputes Codex trusted hashes only
-// when the config records trust and an entry is missing, stale or a PascalCase
-// orphan.
-// Exits 1 when any repair failed, after every step has run.
+// Non-interactive. Once per run it installs the tool's packages and, in a
+// clone, rebuilds a dashboard not built for this version. `--all` repairs every
+// registered project, each under its repair lock. Of config.json it updates
+// only vendored_version, clone_root, a missing codex and a missing name; it
+// brings code.db's file facts current and deletes the retired anatomy files.
+// Exits 1 when any repair failed, after every step has run. src/cli/install.ts → ITEMS holds
+// the per-item repair rules.
 
 export async function run(args: string[]): Promise<number> {
   printUpdateNotice();
@@ -70,17 +55,21 @@ export function upgradeTool(): void {
   if (!installed.ok) console.error(`crank-mem: could not install packages (${installed.detail})`);
   // An installed copy ships its dashboard build.
   if (fromInstalledCopy) return;
-  // A user who set up without the dashboard keeps it that way (setup.json, aegis/safety-fixes).
-  if (!readSetupProfile().dashboard) return;
   if (!dashboardCurrent(path.join(dashboardDir(), "dist"), cliVersion())) {
     const { error } = setUpDashboard();
     if (error) console.error(error);
   }
 }
 
+/** The lock `--all` holds while it repairs a project, so two repairs of one project never overlap. */
+export const REPAIR_LOCK_FILE = "repair.lock";
+
+/** The files the anatomy kept before code.db; `upgrade` deletes them. */
+const RETIRED_ANATOMY_FILES = ["anatomy.md", "anatomy-index.json", "anatomy-index.lock"];
+
 /**
  * Repairs the project at `root`; `"missing"` when it has no config. With
- * `lock`, the repair runs under its anatomy lock, headed by the root it
+ * `lock`, the repair runs under its repair lock, headed by the root it
  * repairs, and a lock not won within the CLI budget is `"busy"`.
  */
 export async function repairProject(
@@ -92,47 +81,57 @@ export async function repairProject(
   const repair = () => (repairSync(root, crankDir) ? "failed" : "ok");
   // withLock's callback is synchronous, so the whole repair stays inside it.
   const result = opts.lock
-    ? withLock(crankDir, CLI_LOCK_BUDGET_MS, () => {
-        console.log(`crank-mem: repairing ${root}`);
-        return repair();
-      })
+    ? withLock(
+        crankDir,
+        CLI_LOCK_BUDGET_MS,
+        () => {
+          console.log(`crank-mem: repairing ${root}`);
+          return repair();
+        },
+        REPAIR_LOCK_FILE,
+      )
     : repair();
   if (result === null) return "busy";
-  // withLock is not reentrant, so the scan takes the lock after the repair releases it.
-  scanLagging(root, crankDir);
+  refreshCodeFacts(root, crankDir);
+  removeRetiredFiles(crankDir);
   return result;
 }
 
 /**
- * Rebuilds the anatomy index when the file on disk is not at INDEX_VERSION. A
- * scan that fails or finds the lock held costs only the scan, never the
- * repair's result or a later project of `--all`.
+ * Brings code.db's file facts current, saying so only when the refresh changed something. A throw, an unreadable store or one busy past its
+ * timeout costs only this step, never the repair's result or a later project of `--all`.
  */
-function scanLagging(root: string, crankDir: string): void {
-  if (indexVersion(crankDir) === INDEX_VERSION) return;
+function refreshCodeFacts(root: string, crankDir: string): void {
   try {
     const config = loadConfig(crankDir);
-    const index = commitIndex(crankDir, CLI_LOCK_BUDGET_MS, (current) =>
-      fullScan(root, config, current),
-    );
-    if (index === null) console.error("crank-mem: anatomy busy, scan skipped");
-    else console.log(scanCompleteLine(index.meta.fileCount));
+    const facts = writeFileFacts(root, config);
+    if (facts.status === "busy") console.error("crank-mem: code.db busy, scan skipped");
+    else if (facts.status === "failed")
+      console.error(`crank-mem: could not scan (${facts.reason})`);
+    else {
+      if (facts.changed) console.log(scanCompleteLine(facts.files));
+      startParsing(config, facts.pending);
+    }
   } catch (err) {
     console.error(`crank-mem: could not scan (${errorMessage(err)})`);
   }
 }
 
-/**
- * The `version` the index file records; undefined when it is missing or
- * unparsable. Reads the raw file because loadIndex stamps every mismatch with
- * INDEX_VERSION.
- */
-function indexVersion(crankDir: string): unknown {
+/** Deletes the retired anatomy files that exist and says so; the line adds the git note in commit mode. */
+function removeRetiredFiles(crankDir: string): void {
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(crankDir, INDEX_FILE), "utf-8"));
-    return isObj(parsed) ? parsed.version : undefined;
-  } catch {
-    return undefined;
+    const present = RETIRED_ANATOMY_FILES.filter((name) =>
+      fs.existsSync(path.join(crankDir, name)),
+    );
+    if (present.length === 0) return;
+    for (const name of present) fs.rmSync(path.join(crankDir, name), { force: true });
+    const commit = loadConfig(crankDir).git === "commit";
+    console.log(
+      `crank-mem: removed the retired anatomy files (${RETIRED_ANATOMY_FILES.join(", ")}).` +
+        (commit ? " git will show them as deleted." : ""),
+    );
+  } catch (err) {
+    console.error(`crank-mem: could not remove the retired anatomy files (${errorMessage(err)})`);
   }
 }
 
@@ -140,8 +139,8 @@ function indexVersion(crankDir: string): unknown {
 export async function repairAll(): Promise<number> {
   let status = 0;
   for (const root of registeredRoots()) {
-    // One project's unreadable or unwritable config must not stop the rest (crank-mem-eval;
-    // Codex review on PR #8): report it, fail the batch, carry on.
+    // Added in our line (see ATTRIBUTION.md; Codex review on our PR #8): one project's unreadable
+    // or unwritable config must not stop the rest. Report it, fail the batch, carry on.
     let result: Awaited<ReturnType<typeof repairProject>>;
     try {
       result = await repairProject(root, { lock: true });
@@ -165,7 +164,8 @@ function repairSync(root: string, crankDir: string): boolean {
   // Every repair runs at any version, so an install already at the current
   // version still converges.
 
-  const hadCodexKey = rawHasCodexKey(path.join(crankDir, CONFIG_FILE));
+  // Keys config.json holds as written; a read or parse failure counts as none.
+  const raw = readJsonObject(path.join(crankDir, CONFIG_FILE)) ?? {};
 
   // An install from before clone_root existed, or one whose clone has moved, is
   // at the current version but cannot report drift — so a same-version upgrade
@@ -176,9 +176,11 @@ function repairSync(root: string, crankDir: string): boolean {
     saveConfig(crankDir, config);
   }
 
-  // A config from before `codex` existed records the choice its wiring implies.
+  // A config from before `codex` and `name` existed records the choice its wiring
+  // implies and the default name; a name already written stays, valid or not.
+  if (!("name" in raw)) config.name = projectName(root);
   const stamped = { ...config, codex: resolveCodex(root, config) };
-  if (!hadCodexKey) saveConfig(crankDir, stamped);
+  if (!("codex" in raw && "name" in raw)) saveConfig(crankDir, stamped);
 
   // Created on first use, so an upgrade that changes nothing leaves no backup.
   let backupDir: string | null = null;
@@ -188,20 +190,10 @@ function repairSync(root: string, crankDir: string): boolean {
   const repaired = repairInstall({ root, crankDir, config: stamped, backupDir: ensureBackupDir });
   printReport(repaired);
 
-  reportMigration(migrateStore(memoryPath(root)));
+  reportMigration(migrateStore(root));
 
   if (prev === current) console.log(`crank-mem: already at ${current} — nothing else to do.`);
   else if (stamped.vendored_version === current)
     console.log(`crank-mem: upgraded vendored hooks ${prev} → ${current}`);
   return repaired.failed;
-}
-
-/** Whether config.json as written holds a `codex` key; a read or parse failure counts as none. */
-function rawHasCodexKey(file: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf-8"));
-    return typeof parsed === "object" && parsed !== null && "codex" in parsed;
-  } catch {
-    return false;
-  }
 }

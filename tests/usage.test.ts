@@ -8,6 +8,7 @@ import {
   childEnv,
   git,
   gitCommit,
+  inZone,
   makeCrankHome,
   makeCrankProject,
   plantMemory,
@@ -21,7 +22,7 @@ import {
   tempDir,
   ZONES,
 } from "./helpers.ts";
-import { MEMORY_NEWER_NOTE, NO_MEMORY_NOTE } from "../src/hooks/lib/memory.ts";
+import { STORE_TEXT } from "../src/hooks/lib/wire.ts";
 import { RECALL_BULLET } from "../src/hooks/lib/injection.ts";
 import type { UsageLine } from "../src/hooks/lib/usage.ts";
 import { usageMetrics } from "../src/cli/usage-metrics.ts";
@@ -398,6 +399,33 @@ describe("usage capture: rotation, failure and placement", () => {
     expect(lines[0]!.v).toBe(1);
   });
 
+  test("concurrent writers at the 4 MiB mark rotate once and keep every line", async () => {
+    const root = makeCrankProject();
+    const padding = "x".repeat(4 * 1024 * 1024 - 10) + "\n";
+    fs.writeFileSync(path.join(root, ".crank/usage.jsonl"), padding);
+    const at = String(Date.now() + 1000);
+    const children = Array.from({ length: 8 }, (_, n) =>
+      Bun.spawn(["bun", path.join(REPO_ROOT, "tests/fixtures/usage-writer.ts"), root, `${n}`, at], {
+        env: childEnv(),
+        stdout: "ignore",
+        stderr: "ignore",
+      }),
+    );
+    expect(await Promise.all(children.map((c) => c.exited))).toEqual(Array(8).fill(0));
+    const rotated = fs.readFileSync(path.join(root, ".crank/usage.1.jsonl"), "utf-8");
+    expect(rotated.startsWith(padding)).toBe(true);
+    const lines = [
+      ...rotated
+        .slice(padding.length)
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l)),
+      ...usageLines(root),
+    ];
+    expect(lines.map((l) => l.requested[0]).sort()).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    for (const line of lines) expect(line).toMatchObject({ v: 1, channel: "get" });
+  });
+
   test("a line that cannot be written changes neither output nor exit status", () => {
     const root = makeCrankProject({ "src/a.ts": "export const a = 1;\n" });
     const home = makeCrankHome();
@@ -700,7 +728,6 @@ describe("usage capture: the outline and unfold lines", () => {
         outcome: "no-reader",
       },
       { channel: "outline", path: null, from: null, matches: 0, capped: false, outcome: "refused" },
-      { channel: "outline", path: null, from: null, matches: 0, capped: false, outcome: "refused" },
       {
         channel: "outline",
         path: "src/x.ts",
@@ -740,11 +767,74 @@ describe("usage capture: the outline and unfold lines", () => {
   }, 30_000);
 });
 
+describe("usage capture: the graph commands", () => {
+  test("anatomy, callers, callees and impact each record a line, and a miss, an ambiguous name and a refusal record their outcome", () => {
+    const root = makeCrankProject({
+      "src/x.ts": "export function f1() {}\nexport function f2() {}\n",
+      "src/y.ts": 'import { f1 } from "./x";\nexport function useF1() {\n  f1();\n}\n',
+      "src/a.ts": "export function save() {}\n",
+      "src/b.ts": "export function save() {}\n",
+      ".env": "SECRET=1\n",
+    });
+    const runs = [
+      claudeCli(root, ["anatomy"]),
+      claudeCli(root, ["callers", "f1"]),
+      claudeCli(root, ["callees", "useF1"]),
+      claudeCli(root, ["impact", "f1"]),
+      claudeCli(root, ["impact", "src/x.ts"]),
+      claudeCli(root, ["callers", "src/x.ts", "nope"]),
+      claudeCli(root, ["callees", "save"]),
+      claudeCli(root, ["impact", ".env", "x"]),
+      claudeCli(root, ["anatomy", "--from", ".env"]),
+    ];
+    expect(runs.map((r) => r.status)).toEqual([0, 0, 0, 0, 0, 1, 1, 1, 0]);
+    const before = lineCount(root);
+    expect(claudeCli(root, ["callers"]).status).toBe(1);
+    expect(claudeCli(root, ["impact", "f1", "--depth", "9"]).status).toBe(1);
+    expect(claudeCli(root, ["anatomy", "a", "b"]).status).toBe(1);
+    expect(lineCount(root)).toBe(before);
+
+    const lines = usageLines(root);
+    expect(lines).toHaveLength(runs.length);
+    lines.forEach((line, i) => {
+      expect(line).toMatchObject({ v: 1, agent: "claude", session: "sess-1", pending: 0 });
+      expect(line.ms).toBeGreaterThanOrEqual(0);
+      expect(line.chars).toBe(runs[i]!.stdout.length);
+    });
+    const pick = (l: Record<string, any>) => [
+      l.channel,
+      l.path,
+      "symbol" in l ? l.symbol : l.from,
+      l.matches,
+      l.outcome,
+    ];
+    expect(lines.map(pick)).toEqual([
+      ["anatomy", null, null, 4, "ok"],
+      ["callers", null, "f1", 1, "ok"],
+      ["callees", null, "useF1", 1, "ok"],
+      ["impact", null, "f1", 1, "ok"],
+      ["impact", "src/x.ts", null, 1, "ok"],
+      ["callers", "src/x.ts", "nope", 0, "not-found"],
+      ["callees", null, "save", 0, "refused"],
+      ["impact", null, "x", 0, "refused"],
+      ["anatomy", null, null, 4, "ok"],
+    ]);
+
+    const bare = tempDir("crank-usage-bare-");
+    expect(claudeCli(bare, ["callers", "f1"]).status).toBe(1);
+    expect(fs.readdirSync(bare)).toEqual([]);
+  }, 60_000);
+});
+
 const D = 86_400_000;
 const X = 999_999;
 const CHANNELS = [
+  "anatomy",
+  "callees",
+  "callers",
   "file-history",
   "get",
+  "impact",
   "outline",
   "search",
   "session-start",
@@ -926,11 +1016,11 @@ describe("usage window: the usage endpoint aggregates the log", () => {
     };
     expect(await usageOf(dash, newer, "days=90&manual=0")).toEqual({
       ...expected,
-      note: MEMORY_NEWER_NOTE,
+      note: STORE_TEXT.newer.note,
     });
     expect(await usageOf(dash, missing, "days=90&manual=0")).toEqual({
       ...expected,
-      note: NO_MEMORY_NOTE,
+      note: STORE_TEXT.missing.note,
     });
     expect(good).not.toHaveProperty("note");
   }, 20_000);
@@ -964,16 +1054,6 @@ describe("usage window: the usage endpoint aggregates the log", () => {
 
 const NOW = Date.UTC(2026, 10, 10, 12);
 const IDS = [1, 2, 3, 4];
-
-/** Runs `fn` in `zone`, then restores the UTC `bun test` starts in; `delete` would fall back to the machine zone. */
-function inZone<T>(zone: string, fn: () => T): T {
-  process.env.TZ = zone;
-  try {
-    return fn();
-  } finally {
-    process.env.TZ = "UTC";
-  }
-}
 
 /** `usageMetrics` at NOW over `events`, with IDS titled as TITLES and every other id absent. */
 function metricsOf(events: object[], days: 7 | 30 | 90, manual = false) {
@@ -1220,12 +1300,13 @@ describe("usageMetrics (in-process)", () => {
       line(T + 60_000, "S1", { channel: "session-start", source: "startup", ids: [1, 2, 4] }),
       line(T + 120_000, "S1", history([2, 3])),
       line(T + 180_000, "S1", history([2, 3])),
-      searchLine(T + 240_000, "claude", "S1", "q", [2]),
+      searchLine(T + 240_000, "claude", "S1", "q", [2, 7]),
       line(T + 300_000, "S2", get([1])),
       line(T + 310_000, "C", { channel: "session-start", source: "startup", ids: [5] }, "codex"),
       line(T + 320_000, null, history([6])),
       line(T + 11_040_000, "S1", get([2])),
       line(T + 11_100_000, "S1", { channel: "timeline", anchor: 3, depth: 5, ids: [3] }),
+      line(T + 11_160_000, "S1", get([7])),
     ];
     expect(metricsOf(lines, 7).surfacedFollowThrough).toBe(0.5);
     expect(metricsOf(lines, 7, true).surfacedFollowThrough).toBe(0.5);
@@ -1268,6 +1349,8 @@ describe("usage capture: the journey's lines reach the usage endpoint", () => {
     expect(claude(["get", String(hit)]).status).toBe(0);
     expect(claude(["outline", "code.ts"]).status).toBe(0);
     expect(claude(["unfold", "code.ts", "one"]).status).toBe(0);
+    for (const args of [["anatomy"], ["callers", "one"], ["callees", "one"], ["impact", "one"]])
+      expect(claude(args).status).toBe(0);
     const manual = runCli(root, ["search", "epsilon"], {
       CLAUDECODE: "",
       CLAUDE_CODE_SESSION_ID: "",
@@ -1312,6 +1395,10 @@ describe("usage capture: the journey's lines reach the usage endpoint", () => {
         get: 1,
         outline: 1,
         unfold: 1,
+        anatomy: 1,
+        callers: 1,
+        callees: 1,
+        impact: 1,
       }),
     );
     expect(all.zeroResultShare).toBeCloseTo(1 / 3);

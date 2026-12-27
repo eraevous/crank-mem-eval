@@ -8,10 +8,12 @@ import type * as sqlite from "node:sqlite";
 import { defaultConfig, saveConfig } from "../src/hooks/lib/config.ts";
 import {
   memoryPath,
-  openMemory,
+  openStoreForWrite,
   type DigestInput,
   type NewObservation,
+  type Position,
 } from "../src/hooks/lib/memory.ts";
+import { SCHEMA_VERSION } from "../src/hooks/lib/memory-schema.ts";
 import { DAEMON_FILE, type DaemonState, type SpoolEntry } from "../src/hooks/lib/spool.ts";
 import { STOP_FILE } from "../src/hooks/lib/user-state.ts";
 import { EMBED_MODEL, MODEL_FILES } from "../src/daemon/embedder.ts";
@@ -20,6 +22,19 @@ import { registerProject } from "../src/hooks/lib/registry.ts";
 import { claudeSessionEnd, claudeStop } from "./fixtures/payloads.ts";
 
 export const REPO_ROOT = path.resolve(import.meta.dir, "..");
+
+/** The permissions.allow rules `crank-mem init` writes, in order: the hand-written oracle for `CRANK_ALLOW_RULES`. */
+export const ALLOW_RULES = [
+  "Bash(crank-mem search *)",
+  "Bash(crank-mem timeline *)",
+  "Bash(crank-mem get *)",
+  "Bash(crank-mem outline *)",
+  "Bash(crank-mem unfold *)",
+  "Bash(crank-mem callers *)",
+  "Bash(crank-mem callees *)",
+  "Bash(crank-mem impact *)",
+  "Bash(crank-mem anatomy *)",
+];
 
 // Every child that inherits process.env checks for a release against a closed local port, never
 // GitHub, unless its test passes a release server.
@@ -39,6 +54,21 @@ export function makeCrankProject(files: Record<string, string> = {}): string {
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, content);
   }
+  return root;
+}
+
+/** Fills and fully parses `root`'s `code.db` through `crank-mem anatomy`. */
+export function buildGraph(root: string): void {
+  const run = runCli(root, ["anatomy"]);
+  if (run.status !== 0 || run.stdout.includes("still pending parse")) {
+    throw new Error(`anatomy did not build the graph: ${run.stderr}${run.stdout}`);
+  }
+}
+
+/** A crank project holding `files` whose `code.db` `crank-mem anatomy` has filled and fully parsed. */
+export function graphProject(files: Record<string, string>): string {
+  const root = makeCrankProject(files);
+  buildGraph(root);
   return root;
 }
 
@@ -163,13 +193,17 @@ export function withEnv<T>(vars: Record<string, string>, fn: () => T): T {
  * current dashboard fixture as CRANK_DASHBOARD_DIR unless `env` overrides them.
  */
 export function runCli(cwd: string, args: string[], env?: Record<string, string>): CliRun {
+  const home = makeCrankHome();
+  // `init` and `upgrade` start a parsing daemon; in a throwaway home nothing ever stops it, and it
+  // rewrites code.db under the test (an uninstall then keeps code.db as "what other tools wrote").
+  if (args[0] === "init" || args[0] === "upgrade") stopDigests(home);
   const result = spawnSync(process.execPath, [path.join(REPO_ROOT, "src/cli/main.ts"), ...args], {
     cwd,
     encoding: "utf-8",
     timeout: 30_000,
     env: childEnv({
       CODEX_HOME: fs.mkdtempSync(path.join(os.tmpdir(), "crank-codexhome-")),
-      CRANK_HOME: makeCrankHome(),
+      CRANK_HOME: home,
       CRANK_DASHBOARD_DIR: sharedDashboardDir(),
       ...env,
     }),
@@ -250,6 +284,27 @@ export function runInstalled(
   args: string[],
   env?: Record<string, string>,
 ): CliRun {
+  // `init` and `upgrade` start a daemon on files that await a parse; a stop state for the run keeps
+  // that daemon out of tests that assert on release checks, pruning and daemon files.
+  const quiet = (args[0] === "init" || args[0] === "upgrade") && readStop(home) === null;
+  if (quiet) stopDigests(home);
+  try {
+    return spawnInstalled(home, cwd, args, env);
+  } finally {
+    if (quiet) fs.rmSync(path.join(home, STOP_FILE), { force: true });
+  }
+}
+
+function readStop(home: string): unknown {
+  return fs.existsSync(path.join(home, STOP_FILE)) ? true : null;
+}
+
+function spawnInstalled(
+  home: string,
+  cwd: string,
+  args: string[],
+  env?: Record<string, string>,
+): CliRun {
   const result = spawnSync(path.join(home, "current/bin/crank-mem"), args, {
     cwd,
     encoding: "utf-8",
@@ -282,7 +337,12 @@ export function initedCopy(
       fs.mkdirSync(path.dirname(path.join(template, rel)), { recursive: true });
       fs.writeFileSync(path.join(template, rel), content);
     }
-    expect(runCli(template, ["init", "--yes", "--codex", "skip"]).status).toBe(0);
+    // A home under a stop state: the template's daemon would parse it while it is copied.
+    const home = makeCrankHome();
+    stopDigests(home);
+    expect(
+      runCli(template, ["init", "--yes", "--codex", "skip"], { CRANK_HOME: home }).status,
+    ).toBe(0);
     initedTemplates.set(key, template);
   }
   const copy = tempDir("crank-copy-");
@@ -300,6 +360,24 @@ export function registeredCopy(home: string, files?: Record<string, string>): st
 /** Set a file's atime and mtime to `ms` since the epoch. */
 export function setMtime(p: string, ms: number): void {
   fs.utimesSync(p, new Date(ms), new Date(ms));
+}
+
+/**
+ * Runs `fn` with `.crank/code.db` and the WAL files beside it made read-only, then restores their
+ * modes. SQLite creates a missing `-wal` or `-shm` at the store's mode, so the restore lists the
+ * files again after `fn`.
+ */
+export function withReadOnlyCodeDb<T>(root: string, fn: () => T): T {
+  const present = () =>
+    ["code.db", "code.db-wal", "code.db-shm"]
+      .map((name) => path.join(root, ".crank", name))
+      .filter((file) => fs.existsSync(file));
+  try {
+    for (const file of present()) fs.chmodSync(file, 0o444);
+    return fn();
+  } finally {
+    for (const file of present()) fs.chmodSync(file, 0o644);
+  }
 }
 
 /** Turn on .crank/debug.log for a temp project. */
@@ -333,18 +411,22 @@ export function seedMemory(
     proposals?: DigestInput["proposals"];
     stale?: DigestInput["stale"];
     request?: string;
+    links?: string[];
+    session?: string;
+    next?: Position;
   } = {},
 ): number[] {
   const n = ++seedCount;
-  const opened = openMemory(memoryPath(root), "write");
+  const sessionId = opts.session ?? `seed-${n}`;
+  const opened = openStoreForWrite(root);
   if (opened.status !== "open") throw new Error(`seedMemory: store is ${opened.status}`);
   const memory = opened.memory;
   try {
     const before = memory.stats("seed", 0).observations;
     memory.appendDigest({
-      session: { id: `seed-${n}`, agent: "claude", transcriptPath: `/seed/seed-${n}.jsonl` },
-      expected: null,
-      next: { uuid: `seed-${n}`, timestamp: new Date().toISOString() },
+      session: { id: sessionId, agent: "claude", transcriptPath: `/seed/${sessionId}.jsonl` },
+      expected: memory.position(sessionId),
+      next: opts.next ?? { uuid: `seed-${n}`, timestamp: new Date().toISOString() },
       model: "seed",
       costUsd: opts.costUsd ?? 0,
       summary: {
@@ -361,9 +443,12 @@ export function seedMemory(
         facts: o.facts ?? [],
         filesRead: o.filesRead ?? [],
         filesModified: o.filesModified ?? [],
+        refs: o.refs ?? [],
       })),
       proposals: opts.proposals ?? [],
       stale: opts.stale ?? [],
+      origin: null,
+      links: opts.links ?? [],
     });
     const after = memory.stats("seed", 0).observations;
     if (after - before !== observations.length) {
@@ -382,7 +467,7 @@ export function seedMemory(
 
 /** Store one vector so `search` embeds its query. */
 export function plantVector(root: string, id: number): void {
-  const opened = openMemory(memoryPath(root), "write");
+  const opened = openStoreForWrite(root);
   if (opened.status !== "open") throw new Error(`store is ${opened.status}`);
   try {
     opened.memory.putVectors(EMBED_MODEL, [{ id, vector: new Float32Array(384) }]);
@@ -391,8 +476,11 @@ export function plantVector(root: string, id: number): void {
   }
 }
 
-/** Write the project's store in one bad state: a newer schema, or a file that is not a database. */
-export function plantMemory(root: string, state: "newer" | "unreadable"): void {
+/**
+ * Write the project's store in one bad state: a newer schema, a file that is not a database, or a
+ * database at the current schema version with no tables, which opens and then fails every query.
+ */
+export function plantMemory(root: string, state: "newer" | "unreadable" | "broken"): void {
   const file = memoryPath(root);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (state === "unreadable") {
@@ -401,7 +489,8 @@ export function plantMemory(root: string, state: "newer" | "unreadable"): void {
   }
   const mod = process.getBuiltinModule("node:sqlite") as typeof sqlite;
   const db = new mod.DatabaseSync(file);
-  db.exec("PRAGMA user_version = 3");
+  if (state === "newer") db.exec("PRAGMA journal_mode=WAL");
+  db.exec(`PRAGMA user_version = ${state === "newer" ? SCHEMA_VERSION + 1 : SCHEMA_VERSION}`);
   db.close();
 }
 
@@ -508,15 +597,11 @@ export function fakeClaude(
   };
 }
 
-/**
- * A temp project with digests and consolidation on; `extraConfig` keys are written into
- * config.json as given, and `temps` registers the root for cleanup. Consolidation got its own
- * switch in aegis/safety-fixes; this helper turns it on so the consolidation tests keep running.
- */
+/** A temp project with digests on; `extraConfig` keys are written into config.json as given, and `temps` registers the root for cleanup. */
 export function digestProject(extraConfig: Record<string, unknown> = {}, temps?: string[]): string {
   const root = makeCrankProject();
   temps?.push(root);
-  saveConfig(path.join(root, ".crank"), { ...defaultConfig(), digest: true, consolidate: true });
+  saveConfig(path.join(root, ".crank"), { ...defaultConfig(), digest: true });
   if (Object.keys(extraConfig).length > 0) {
     const file = path.join(root, ".crank/config.json");
     fs.writeFileSync(
@@ -585,18 +670,45 @@ export function userRecord(uuid: string, timestamp: string, content: string): st
 }
 
 /** An `assistant` transcript record holding one `Read` call of `filePath`, as one JSONL line. */
-export function readRecord(uuid: string, timestamp: string, filePath: string): string {
-  return JSON.stringify({
+/**
+ * An assistant Read of `filePath` and, unless `result` is "pending", the user record holding its tool_result
+ * (uuid `<uuid>-r`, same timestamp). "denied" gives the `is_error: true` result a refused call gets.
+ */
+export function readRecord(
+  uuid: string,
+  timestamp: string,
+  filePath: string,
+  result: "ok" | "denied" | "pending" = "ok",
+): string {
+  const id = "toolu_" + uuid;
+  const use = JSON.stringify({
     type: "assistant",
     uuid,
     timestamp,
     message: {
       role: "assistant",
+      content: [{ type: "tool_use", id, name: "Read", input: { file_path: filePath } }],
+    },
+  });
+  if (result === "pending") return use;
+  const denied = result === "denied";
+  const res = JSON.stringify({
+    type: "user",
+    uuid: uuid + "-r",
+    timestamp,
+    message: {
+      role: "user",
       content: [
-        { type: "tool_use", id: "toolu_" + uuid, name: "Read", input: { file_path: filePath } },
+        {
+          type: "tool_result",
+          tool_use_id: id,
+          content: denied ? "The user doesn't want to proceed with this tool use." : "1\tok",
+          ...(denied ? { is_error: true } : {}),
+        },
       ],
     },
   });
+  return use + "\n" + res;
 }
 
 /** Append records to a transcript; the leading newline ends the fixture's partial last line. */
@@ -641,6 +753,24 @@ export function killDaemon(crankHome: string): void {
   }
 }
 
+/**
+ * A `clone_root` whose `bin/crank-mem` only records that it ran. A daemon started under a stop
+ * state leaves no trace once it exits, so a test that no daemon started reads this record instead.
+ */
+export function fakeCloneRoot(): { root: string; starts(): number } {
+  const root = tempDir("crank-fake-clone-");
+  const calls = path.join(root, "calls");
+  fs.mkdirSync(path.join(root, "bin"));
+  fs.writeFileSync(path.join(root, "bin/crank-mem"), `#!/bin/sh\necho "$@" >> "${calls}"\n`, {
+    mode: 0o755,
+  });
+  return {
+    root,
+    starts: () =>
+      fs.existsSync(calls) ? fs.readFileSync(calls, "utf-8").split("\n").length - 1 : 0,
+  };
+}
+
 /** The model `crank-mem setup` put in the real ~/.crank/models; read only, and it throws when the model is absent. */
 export function realModelsDir(): string {
   const dir = path.join(os.homedir(), ".crank", "models");
@@ -664,7 +794,7 @@ export function makeModelHome(): string {
  * Start `script` under this runtime with `args` plus `--log <file>`; it prints `PORT <n>` once
  * listening on 127.0.0.1 and appends each requested path to the log, which `requests()` lists.
  */
-export async function startFixtureServer(
+async function startFixtureServer(
   script: string,
   args: string[],
 ): Promise<{ url: string; requests(): string[]; stop(): void }> {
@@ -822,6 +952,16 @@ export function projectId(root: string): string {
 // bun test runs this process in UTC, so each CLI child gets a pinned zone and dates are computed in it.
 // Zones on both sides of UTC make a UTC-midnight reading fail at any hour in one of them.
 export const ZONES = ["Pacific/Kiritimati", "Pacific/Pago_Pago"];
+
+/** Runs `fn` in `zone`, then restores the UTC `bun test` starts in; `delete` would fall back to the machine zone. */
+export function inZone<T>(zone: string, fn: () => T): T {
+  process.env.TZ = zone;
+  try {
+    return fn();
+  } finally {
+    process.env.TZ = "UTC";
+  }
+}
 
 const STARTUP_LINE = /^crank-mem dashboard: (http:\/\/127\.0\.0\.1:(\d+)\/\?token=([0-9a-f]+))\n/;
 

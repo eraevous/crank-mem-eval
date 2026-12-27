@@ -1,38 +1,31 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { estimateProseTokens } from "./tokens.ts";
-import { ISO_DATE, parseBullets } from "./bullets.ts";
-import { SOURCE_EXTENSIONS } from "./scanner.ts";
-import { symbolsSupported } from "./symbols.ts";
+import { parseBullets } from "./bullets.ts";
+import { citationCheck, type CitationCheck } from "./citations.ts";
+import { graphCounts, readCodeDb, type GraphCounts } from "./code-db.ts";
 import { CEREBRUM_FILE } from "./cerebrum-files.ts";
 import { debugEvent } from "./debug.ts";
 import { driftNote } from "./drift.ts";
-import {
-  MEMORY_NEWER_NOTE,
-  MEMORY_OLDER_NOTE,
-  formatLine,
-  memoryPath,
-  memoryStatus,
-  openMemory,
-} from "./memory.ts";
+import { formatLine, readStoreSync, storeStatus, type StoreRead } from "./memory.ts";
+import { linkedProjects } from "./registry.ts";
 import { digestGate, type DigestGate } from "./spool.ts";
 import type { CrankConfig } from "./config.ts";
-import { loadIndex, type AnatomyIndex } from "./store.ts";
 import type { UsageEvent } from "./usage.ts";
-import type { ObservationLine } from "./wire.ts";
+import { STORE_TEXT, type ObservationLine } from "./wire.ts";
 
 // Session-start injection: instructions (carrying a one-line pointer to the
-// file map, the code pointer, and the recall pointer when recallApplies) → staleness/drift/
+// code graph, the code pointer, and the recall pointer when recallApplies) → staleness/drift/
 // capture notes → the recall sections from memory.db (next steps, only while
 // digests run, then recent memory) → cerebrum excerpt → ADR filenames. No
-// digest state asks the agent to keep memory: the instructions carry no upkeep
-// protocol and the excerpt labels its sections by name alone.
+// digest state asks the agent to keep memory: the excerpt labels its sections
+// by name alone.
 //
-// The map is not injected, only a one-line pointer to it. Inlining the map
+// The file list is not injected, only a one-line pointer to `crank-mem anatomy`. Inlining it
 // cost 74% of the injection; ADR 0005 records the measurement.
 
 /** Ceiling on the whole excerpt, set to catch a runaway file. */
-export const CEREBRUM_INJECT_TOKEN_CAP = 1500;
+const CEREBRUM_INJECT_TOKEN_CAP = 1500;
 /** Sub-cap on User Preferences, so prefs can't crowd memory out of the excerpt. */
 export const PREFS_TOKEN_CAP = 400;
 export const ADR_RECENT_COUNT = 20;
@@ -45,7 +38,7 @@ export const INDEX_ENTRY_CHARS = 48;
  * bullet under budget pressure, so a few long recent bullets cannot push every
  * hidden bullet's name out of the excerpt.
  */
-export const MEMORY_INDEX_ALLOWANCE_BYTES = 600;
+const MEMORY_INDEX_ALLOWANCE_BYTES = 600;
 /** First line of every injection; `crank-mem stats` finds it in Codex rollouts. */
 export const INJECTION_HEADING = "## crank-mem (project memory)";
 /** Points at the memory store's read commands; see recallApplies for when it shows. */
@@ -53,10 +46,10 @@ export const RECALL_BULLET =
   "- Past work: before you change how an area behaves, debug a failure again, or act on earlier work the user mentions, run `crank-mem search <query>`; open any `#id` shown here or in file history with `crank-mem get <id...>`, and `crank-mem timeline <id>` shows what surrounds one.";
 /** Points at the code commands; session start and SubagentStart show it ungated. */
 export const CODE_BULLET =
-  "- Code: `crank-mem outline <file>` lists a source file's symbols with line ranges, and `crank-mem unfold <file> <symbol|line>` prints one in full.";
+  "- Code: `crank-mem outline <file>` lists a source file's symbols with line ranges, and `crank-mem unfold <file> <symbol|line>` prints one in full. `crank-mem callers|callees <symbol>` and `crank-mem impact <file|symbol>` show what calls what and what a change reaches.";
 
 /**
- * Cerebrum sections read as semantic memory, lowercased. `## Memory` is the
+ * Cerebrum sections read as memory bullets, lowercased. `## Memory` is the
  * canonical heading; the other two are read for the installs that predate it.
  * Legacy headings are read as-is: consolidation edits bullets, never headings.
  */
@@ -69,42 +62,19 @@ const CEREBRUM_HEADER = "## Cerebrum (.crank/cerebrum.md)";
 const SYMBOL_GAPS_NAMED = 3;
 
 /**
- * The anatomy.md pointer, stating what the index covers. A capped index can
- * omit whole directories, so the pointer names the cap and the languages
- * without symbol ranges, which tell an agent when to fall back to search.
+ * The `crank-mem anatomy` pointer. With the graph's counts it states how many files the command
+ * lists, how many still await a parse and which languages have no symbol ranges, which tell an
+ * agent when to fall back to search; without them it drops the count and both clauses.
  */
-function anatomyPointer(index: AnatomyIndex, codex: boolean): string {
-  const { fileCount, truncated, candidateCount } = index.meta;
-  const counted =
-    truncated && candidateCount !== undefined
-      ? `${fileCount} of ${candidateCount}`
-      : `${fileCount}`;
-  // A truncated walk keeps candidateCount only when it came from git's ranked
-  // listing; the fallback directory walk stops uncounted, in path order.
-  const coverage = !truncated
-    ? "That is every indexable file in the project."
-    : `It is capped at max_files, active files first, then ${
-        candidateCount !== undefined ? "first-party source" : "by path"
-      }:\n  a file missing from it may still exist.`;
-  const gaps = new Map<string, number>();
-  for (const rel of Object.keys(index.files)) {
-    const ext = path.extname(rel).toLowerCase();
-    if (SOURCE_EXTENSIONS.has(ext) && !symbolsSupported(ext))
-      gaps.set(ext, (gaps.get(ext) ?? 0) + 1);
-  }
-  const named = [...gaps]
-    .sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1))
-    .slice(0, SYMBOL_GAPS_NAMED)
-    .map(([ext]) => ext);
-  const symbols = named.length ? ` (no symbol ranges for ${named.join(", ")} files)` : "";
-  const slice = codex
-    ? "`sed -n 'START,ENDp' file`"
-    : "Read with offset/limit, or `sed -n 'START,ENDp' file`";
-  return `- \`.crank/anatomy.md\` indexes ${counted} file(s) with descriptions, token sizes,
-  and per-symbol line ranges${symbols}.
-  ${coverage}
-  Use it for token sizes and symbol line ranges before slice-reading a large
-  file (${slice}).`;
+function graphPointer(graph: GraphCounts | null): string {
+  const lists = graph ? `the project's ${graph.files} file(s)` : "the project's files";
+  const pending =
+    graph && graph.pending > 0
+      ? ` (symbols for ${graph.pending} files are still being parsed)`
+      : "";
+  const named = graph?.gaps.slice(0, SYMBOL_GAPS_NAMED) ?? [];
+  const gaps = named.length ? ` (no symbol ranges for ${named.join(", ")} files)` : "";
+  return `- \`crank-mem anatomy [<dir>]\` lists ${lists} with descriptions, token sizes and symbol line ranges${pending}${gaps}; use it before slice-reading a large file.`;
 }
 
 /** Bytes of the newest digest's next steps worth a section; longer ones are left to `crank-mem get`. */
@@ -114,13 +84,19 @@ const RECENT_MEMORY_MAX_BYTES = 1536;
 /** Observations read for the recent memory section, before the byte cap. */
 const RECENT_MEMORY_ROWS = 50;
 
-function instructions(index: AnatomyIndex, codex: boolean, recall: boolean): string {
+function recallBullets(linked: string[]): string[] {
+  return linked.length
+    ? [RECALL_BULLET, `- Search also covers linked projects: ${linked.join(", ")}.`]
+    : [RECALL_BULLET];
+}
+
+function instructions(graph: GraphCounts | null, recall: boolean, linked: string[]): string {
   const lead =
-    "This project keeps a token-annotated file index in `.crank/anatomy.md` and\nproject memory in `.crank/cerebrum.md`.";
+    "This project keeps a code graph in `.crank/code.db` and project memory in `.crank/cerebrum.md`.";
   const bullets = [
-    anatomyPointer(index, codex),
+    graphPointer(graph),
     CODE_BULLET,
-    ...(recall ? [RECALL_BULLET] : []),
+    ...(recall ? recallBullets(linked) : []),
     PROOF_AND_ADR_BULLETS,
   ];
   return `${INJECTION_HEADING}\n\n${lead}\n\n${bullets.join("\n")}`;
@@ -135,12 +111,11 @@ const PROOF_AND_ADR_BULLETS = `- Memory is not proof of current behavior; verify
 export interface InjectionSources {
   cerebrumMd: string | null;
   adrFilenames: string[];
-  index: AnatomyIndex;
+  /** What `code.db` holds, for the anatomy pointer. Absent: the pointer carries no count. */
+  graph?: GraphCounts | null;
   /** Italic notes near the top, in display order. Absent: none. */
   notes?: string[];
   adrPath: string;
-  /** Codex session: name AGENTS.md alone and no Read tool (ADR 0003). */
-  codex?: boolean;
   /** Project root; when set, the excerpt tags cited files that vanished or changed. */
   projectRoot?: string;
   /** Digests run for this session, so recall applies with no store yet. Absent: false. */
@@ -149,9 +124,11 @@ export interface InjectionSources {
   recall?: Recall;
 }
 
-type Recall =
-  | { status: "open"; nextSteps: string | null; recent: ObservationLine[] }
-  | { status: "missing" | "older" | "newer" | "unreadable" };
+type Recall = StoreRead<{
+  nextSteps: string | null;
+  recent: ObservationLine[];
+  linked: { name: string; root: string }[];
+}>;
 
 /** The recall bullet shows with a readable store, and while digests run with none yet, since they will fill it. */
 function recallApplies(running: boolean, status: Recall["status"]): boolean {
@@ -165,8 +142,7 @@ function captureNotes(gate: DigestGate, status: Recall["status"]): string[] {
     notes.push(
       `crank-mem digests stopped (${gate.stop.reason}): run \`crank-mem digest resume\` once that is fixed.`,
     );
-  if (status === "newer") notes.push(MEMORY_NEWER_NOTE);
-  if (status === "older") notes.push(MEMORY_OLDER_NOTE);
+  if (status === "newer" || status === "older") notes.push(STORE_TEXT[status].note);
   if (gate.stalled) {
     notes.push(
       "crank-mem: a session here has waited over 2 hours for its digest; see `crank-mem stats`.",
@@ -193,16 +169,12 @@ export interface Excerpt {
  * The injected slice of cerebrum.md: User Preferences, then the most recent
  * memory bullets, whole.
  *
- * The file is walked once, top to bottom, and every bullet lands in one of two
- * buckets by the `## ` heading above it — so an unmigrated file's Key Learnings
- * and Do-Not-Repeat sections read as one merged memory section, in DOCUMENT
- * order. Document order matters: an agent that appends a fresh `## Memory` to
- * the bottom of an unmigrated file would, under a fixed section sequence, have
- * its newest bullets sorted to the front and trimmed away first.
+ * Every bullet lands in one of two buckets by the `## ` heading above it, in
+ * document order, so an unmigrated file's Key Learnings and Do-Not-Repeat
+ * sections read as one merged memory section.
  *
- * Bullets arrive whole — wrapped prose, sub-bullets and all (see lib/bullets.ts)
- * — because the first physical line of an agent-written bullet is usually a
- * fragment, and half a learning is worse than none. The file's own headings
+ * Bullets arrive whole, wrapped prose and sub-bullets included (see
+ * lib/bullets.ts): half a learning is worse than none. The file's own headings
  * never appear inside a bucket; each bucket is labelled by its name alone.
  *
  * Every bullet left out, older memory or preferences over PREFS_TOKEN_CAP, is
@@ -214,9 +186,8 @@ export interface Excerpt {
  * goes first while the memory index is over MEMORY_INDEX_ALLOWANCE_BYTES, then
  * the oldest recent memory bullet, which joins the index, then the rest of the
  * memory index, then the preference index entries, then the oldest preference:
- * what an agent just recorded is what the next session most needs, and a
- * user-stated preference outranks anything the agent inferred. Nothing is ever
- * cut mid-bullet.
+ * the newest bullets consolidation added are what the next session most needs,
+ * and a user-stated preference outranks anything the agent inferred.
  *
  * `balanced` drops both index lists first, then the oldest bullet of whichever
  * kind takes more bytes, so a 2,048-byte budget still carries a memory bullet
@@ -225,69 +196,35 @@ export interface Excerpt {
 export function excerptOf(
   md: string,
   budgetBytes: number,
-  cited?: CitedFiles,
+  cited?: CitationCheck,
   balanced = false,
 ): Excerpt {
-  const prefsLines: string[] = [];
-  const memoryLines: string[] = [];
-  let bucket: string[] | null = null;
-  for (const line of md.split("\n")) {
-    if (line.startsWith("## ")) {
-      const heading = line.slice(3).trim().toLowerCase();
-      bucket =
-        heading === PREFS_HEADING ? prefsLines : MEMORY_HEADINGS.has(heading) ? memoryLines : null;
-    }
-    bucket?.push(line);
-  }
-
-  const allPrefs = parseBullets(prefsLines);
-  const allMemory = parseBullets(memoryLines);
+  const sections = cerebrumSections(md);
+  const allPrefs = parseBullets(sections.prefs);
+  const allMemory = parseBullets(sections.memory);
   const prefs = [...allPrefs];
   const memory = [...allMemory];
   const total = prefs.length + memory.length;
   const prefsTotal = prefs.length;
-  const prefsIndex: string[] = [];
-  while (prefs.length && estimateProseTokens(prefs.join("\n")) > PREFS_TOKEN_CAP) {
-    prefsIndex.push(indexEntry(prefs.shift()!));
-  }
+  const prefsIndex = capPrefs(prefs);
   const memoryIndex = memory
     .splice(0, Math.max(0, memory.length - MEMORY_RECENT_COUNT))
     .map(indexEntry);
   if (cited) {
-    const byName = basenameIndex(cited.index);
     for (const list of [prefs, memory])
-      list.forEach((b, i) => (list[i] = b + citationTags(b, cited, byName)));
+      list.forEach((b, i) => (list[i] = b + citationTags(b, cited)));
   }
 
-  const render = (): string => {
-    if (!prefs.length && !memory.length && !prefsIndex.length && !memoryIndex.length) return "";
-    const parts: string[] = [CEREBRUM_HEADER];
-    if (prefs.length) parts.push("### User Preferences", ...prefs);
-    if (memory.length) parts.push("### Memory", ...memory);
-    const hidden = total - prefs.length - memory.length;
-    if (hidden) parts.push(`### Not shown (${hidden} of ${total}; grep .crank/cerebrum.md)`);
-    parts.push(...prefsIndex, ...memoryIndex);
-    return parts.join("\n");
-  };
-
-  const size = (list: string[]): number => bytes(list.join("\n"));
-  let text = render();
+  const state: ExcerptState = { prefs, memory, prefsIndex, memoryIndex, total };
+  let text = renderExcerpt(state);
   while (
     text &&
     (estimateProseTokens(text) > CEREBRUM_INJECT_TOKEN_CAP || bytes(text) > budgetBytes)
   ) {
-    const indexOver =
-      balanced || !memory.length || size(memoryIndex) > MEMORY_INDEX_ALLOWANCE_BYTES;
-    if (memoryIndex.length && indexOver) memoryIndex.shift();
-    else if (balanced && prefsIndex.length) prefsIndex.shift();
-    else if (memory.length && !(balanced && size(prefs) > size(memory))) {
-      const dropped = memory.shift()!;
-      if (!balanced) memoryIndex.push(indexEntry(dropped));
-    } else if (prefsIndex.length) prefsIndex.shift();
-    else prefs.shift();
-    text = render();
+    shedOne(state, balanced);
+    text = renderExcerpt(state);
   }
-  // Every cut above takes from the front, so the hidden bullets are the oldest.
+  // Every cut takes from the front, so the hidden bullets are the oldest.
   return {
     text,
     total,
@@ -301,79 +238,67 @@ export function excerptOf(
   };
 }
 
-/** What the excerpt checks a bullet's citations against. */
-export interface CitedFiles {
-  index: AnatomyIndex;
-  root: string;
+/** The excerpt's bullet and index lists; `shedOne` cuts each from the front in place. */
+interface ExcerptState {
+  prefs: string[];
+  memory: string[];
+  prefsIndex: string[];
+  memoryIndex: string[];
+  total: number;
 }
 
-/** A backticked file citation: a path or basename with an extension, then an optional `:line`. */
-const FILE_CITATION = /^([^\s*=:]+\.[A-Za-z]\w*)(?::\d+(?:-\d+)?)?$/;
-
-/** The index's files grouped by basename, for resolving a cited basename. */
-export function basenameIndex(index: AnatomyIndex): Map<string, string[]> {
-  const byName = new Map<string, string[]>();
-  for (const rel of Object.keys(index.files)) {
-    const name = path.posix.basename(rel);
-    byName.set(name, [...(byName.get(name) ?? []), rel]);
+/** The lines under the preferences heading and under every memory heading, headings included. */
+function cerebrumSections(md: string): { prefs: string[]; memory: string[] } {
+  const prefs: string[] = [];
+  const memory: string[] = [];
+  let bucket: string[] | null = null;
+  for (const line of md.split("\n")) {
+    if (line.startsWith("## ")) {
+      const heading = line.slice(3).trim().toLowerCase();
+      bucket = heading === PREFS_HEADING ? prefs : MEMORY_HEADINGS.has(heading) ? memory : null;
+    }
+    bucket?.push(line);
   }
-  return byName;
+  return { prefs, memory };
 }
 
-/**
- * The files a bullet cites in backticks that are missing or modified, each
- * listed once. Missing: a path that is neither indexed nor on disk. Modified:
- * an indexed file whose mtime is past `sinceMs`, or, with `sinceMs` null, past
- * the end of the bullet's latest date; an undated bullet then has none.
- *
- * A basename resolves by a unique suffix match against the index, because
- * agents cite `geometry.py` far more often than its full path. An unresolved
- * basename is never called missing: the index omits files past max_files and
- * unindexable ones, and a dotted symbol such as `fs.statSync` reads the same.
- */
-export function citationStatus(
-  bullet: string,
-  cited: CitedFiles,
-  byName: Map<string, string[]>,
-  sinceMs: number | null,
-): { missing: string[]; modified: string[] } {
-  const cutoffMs = sinceMs ?? latestDateEnd(bullet);
-  const missing = new Set<string>();
-  const modified = new Set<string>();
-  for (const rel of fileCitations(bullet)) {
-    const status = resolveCitation(rel, cited, byName, cutoffMs);
-    if (status === "missing") missing.add(rel);
-    else if (status === "modified") modified.add(rel);
+/** Moves the oldest preferences into index entries until the rest fit PREFS_TOKEN_CAP. */
+function capPrefs(prefs: string[]): string[] {
+  const prefsIndex: string[] = [];
+  while (prefs.length && estimateProseTokens(prefs.join("\n")) > PREFS_TOKEN_CAP) {
+    prefsIndex.push(indexEntry(prefs.shift()!));
   }
-  return { missing: [...missing], modified: [...modified] };
+  return prefsIndex;
 }
 
-/** The end of the latest ISO date in a text, local time, in ms; null without a date. */
-function latestDateEnd(text: string): number | null {
-  let latest: number | null = null;
-  for (const [, y, m, d] of text.matchAll(ISO_DATE)) {
-    const end = new Date(Number(y), Number(m) - 1, Number(d) + 1).getTime();
-    if (latest === null || end > latest) latest = end;
-  }
-  return latest;
+function renderExcerpt(state: ExcerptState): string {
+  const { prefs, memory, prefsIndex, memoryIndex, total } = state;
+  if (!prefs.length && !memory.length && !prefsIndex.length && !memoryIndex.length) return "";
+  const parts: string[] = [CEREBRUM_HEADER];
+  if (prefs.length) parts.push("### User Preferences", ...prefs);
+  if (memory.length) parts.push("### Memory", ...memory);
+  const hidden = total - prefs.length - memory.length;
+  if (hidden) parts.push(`### Not shown (${hidden} of ${total}; grep .crank/cerebrum.md)`);
+  parts.push(...prefsIndex, ...memoryIndex);
+  return parts.join("\n");
 }
 
-/** One citation's status: modified past `cutoffMs`, missing, or null for neither. */
-function resolveCitation(
-  rel: string,
-  cited: CitedFiles,
-  byName: Map<string, string[]>,
-  cutoffMs: number | null,
-): "missing" | "modified" | null {
-  const hits = cited.index.files[rel]
-    ? [rel]
-    : (byName.get(path.posix.basename(rel)) ?? []).filter((c) => c.endsWith("/" + rel));
-  if (hits.length === 1) {
-    return cutoffMs !== null && cited.index.files[hits[0]!]!.mtimeMs > cutoffMs ? "modified" : null;
-  }
-  if (!hits.length && rel.includes("/") && !fs.existsSync(path.join(cited.root, rel)))
-    return "missing";
-  return null;
+function listBytes(list: string[]): number {
+  return bytes(list.join("\n"));
+}
+
+/** One cut by the drop rule `excerptOf` documents. */
+function shedOne(state: ExcerptState, balanced: boolean): void {
+  const { prefs, memory, prefsIndex, memoryIndex } = state;
+  const indexOver =
+    balanced || !memory.length || listBytes(memoryIndex) > MEMORY_INDEX_ALLOWANCE_BYTES;
+  if (memoryIndex.length && indexOver) memoryIndex.shift();
+  else if (balanced && prefsIndex.length) prefsIndex.shift();
+  else if (memory.length && !(balanced && listBytes(prefs) > listBytes(memory))) {
+    const dropped = memory.shift()!;
+    if (!balanced) memoryIndex.push(indexEntry(dropped));
+  } else if (prefsIndex.length) prefsIndex.shift();
+  else prefs.shift();
 }
 
 /**
@@ -381,26 +306,12 @@ function resolveCitation(
  * ` [cited file modified after this note; check: …]`, empty when nothing is
  * flagged. A checkout resets mtimes, hence "check".
  */
-function citationTags(bullet: string, cited: CitedFiles, byName: Map<string, string[]>): string {
-  const { missing, modified } = citationStatus(bullet, cited, byName, null);
+function citationTags(bullet: string, check: CitationCheck): string {
+  const { missing, modified } = check.status(bullet, null);
   return (
     (missing.length ? ` [cited file missing: ${missing.join(", ")}]` : "") +
     (modified.length ? ` [cited file modified after this note; check: ${modified.join(", ")}]` : "")
   );
-}
-
-/**
- * The files a text cites in backticks, as written minus a leading `./` and a
- * `:line` suffix. Spans starting with `-`, `/` or `~` are flags, routes and
- * home paths, and `*` or `=` marks a glob or an assignment, so none of them count.
- */
-export function fileCitations(text: string): string[] {
-  const cited: string[] = [];
-  for (const [, span] of text.matchAll(/`([^`\n]+)`/g)) {
-    const match = /^[-/~]/.test(span!) ? null : FILE_CITATION.exec(span!);
-    if (match) cited.push(match[1]!.replace(/^\.\//, ""));
-  }
-  return cited;
 }
 
 /**
@@ -438,7 +349,7 @@ export interface Shown {
  * natural bound — is trimmed to what remains instead of quietly evicting the
  * ADRs behind it.
  *
- * The instructions are exempt: they carry the file-map pointer and the ADR protocol, so a
+ * The instructions are exempt: they carry the anatomy pointer and the ADR protocol, so a
  * budget too small to hold them is a misconfiguration, not a reason to inject a
  * headless fragment. Consequence: the result can exceed `budgetBytes`, but only
  * by the fixed size of the instructions.
@@ -453,7 +364,14 @@ export function composeInjection(
   const running = sources.running ?? false;
   const recall = sources.recall;
   const recallPointer = recall ? recallApplies(running, recall.status) : false;
-  const parts: string[] = [instructions(sources.index, sources.codex ?? false, recallPointer)];
+  const links = recall?.status === "open" ? recall.value.linked : [];
+  const parts: string[] = [
+    instructions(
+      sources.graph ?? null,
+      recallPointer,
+      links.map((p) => p.name),
+    ),
+  ];
   const shown: Shown = {
     recentIds: [],
     nextSteps: false,
@@ -488,7 +406,9 @@ export function composeInjection(
     excerpt = excerptOf(
       sources.cerebrumMd,
       budgetBytes - used - adrReserve - bytes(SEP),
-      sources.projectRoot ? { index: sources.index, root: sources.projectRoot } : undefined,
+      sources.projectRoot
+        ? citationCheck({ root: sources.projectRoot }, { resolve: () => links })
+        : undefined,
     );
     if (excerpt.text) shown.cerebrum = fit(excerpt.text);
   }
@@ -498,7 +418,6 @@ export function composeInjection(
   return { text: parts.join(SEP), excerpt, shown };
 }
 
-/** Add each non-empty note through `fit`; returns how many fit. */
 function noteSections(notes: string[], fit: (section: string) => boolean): number {
   let count = 0;
   for (const note of notes) if (note && fit(`_Note: ${note}_`)) count++;
@@ -510,7 +429,7 @@ function recallSections(
   recall: Extract<Recall, { status: "open" }>,
   fit: (section: string) => boolean,
 ): Pick<Shown, "nextSteps" | "recentIds"> {
-  const { nextSteps, recent } = recall;
+  const { nextSteps, recent } = recall.value;
   const shown: Pick<Shown, "nextSteps" | "recentIds"> = { nextSteps: false, recentIds: [] };
   if (nextSteps !== null && bytes(nextSteps) <= NEXT_STEPS_MAX_BYTES) {
     shown.nextSteps = fit(`## Next steps (last digested session)\n${nextSteps}`);
@@ -537,7 +456,7 @@ function adrSectionOf(sources: InjectionSources): string | null {
 }
 
 /** Load ADR filenames (NNNN-*.md) from the configured directory. */
-export function listAdrFilenames(projectRoot: string, adrPath: string): string[] {
+function listAdrFilenames(projectRoot: string, adrPath: string): string[] {
   try {
     return fs
       .readdirSync(path.join(projectRoot, adrPath))
@@ -569,12 +488,12 @@ export function subagentInjection(
   opts: { agentType: string | null },
 ): { text: string; usage: SubagentStartUsage } {
   const running = digestGate(config, false, root).running;
-  const recall = recallApplies(running, memoryStatus(memoryPath(root)));
+  const recall = recallApplies(running, storeStatus(root));
 
   const md = readCerebrum(crankDir);
   // Balanced: at this budget the session-start order leaves no room for memory.
   const excerpt = md
-    ? excerptOf(md, SUBAGENT_EXCERPT_BYTES, { index: loadIndex(crankDir), root }, true).text
+    ? excerptOf(md, SUBAGENT_EXCERPT_BYTES, citationCheck({ root }), true).text
     : "";
 
   const lines = [INJECTION_HEADING];
@@ -594,7 +513,7 @@ export function subagentInjection(
 }
 
 /** The one read of cerebrum.md; any read error reads as absent. */
-function readCerebrum(crankDir: string): string | null {
+export function readCerebrum(crankDir: string): string | null {
   try {
     return fs.readFileSync(path.join(crankDir, CEREBRUM_FILE), "utf-8");
   } catch {
@@ -614,11 +533,11 @@ export function sessionStartInjection(
   root: string,
   crankDir: string,
   config: CrankConfig,
-  index: AnatomyIndex,
   opts: { codex: boolean; source: string | null; stalenessNote: string | null },
 ): { text: string; excerpt: Excerpt | null; usage: SessionStartUsage } {
   const gate = digestGate(config, opts.codex, root);
   const recall = readRecall(root, gate);
+  const graph = readGraph(root);
   const drift = driftNote(config);
   const notes = [opts.stalenessNote, drift, ...captureNotes(gate, recall.status)].filter(
     (note) => note !== null,
@@ -626,10 +545,9 @@ export function sessionStartInjection(
   const sources = {
     cerebrumMd: readCerebrum(crankDir),
     adrFilenames: listAdrFilenames(root, config.adr_path),
-    index,
+    graph,
     adrPath: config.adr_path,
     projectRoot: root,
-    codex: opts.codex,
     recall,
     running: gate.running,
     notes,
@@ -637,7 +555,7 @@ export function sessionStartInjection(
   const { text, excerpt, shown } = composeInjection(sources, config.injection_budget_bytes);
   debugEvent("injected", {
     source: opts.source,
-    fileCount: index.meta.fileCount,
+    fileCount: graph?.files ?? null,
     injectionTokens: estimateProseTokens(text),
     // Bytes bind, not tokens: see injection_budget_bytes in config.ts.
     injectionBytes: bytes(text),
@@ -667,18 +585,14 @@ export function sessionStartInjection(
 }
 
 function readRecall(root: string, gate: DigestGate): Recall {
-  const opened = openMemory(memoryPath(root), "read");
-  if (opened.status !== "open") return { status: opened.status };
-  const { memory } = opened;
-  try {
-    return {
-      status: "open",
-      nextSteps: gate.running && gate.drained ? memory.latestNextSteps() : null,
-      recent: memory.recent(RECENT_MEMORY_ROWS),
-    };
-  } catch {
-    return { status: "unreadable" };
-  } finally {
-    memory.close();
-  }
+  return readStoreSync(root, (memory) => ({
+    nextSteps: gate.running && gate.drained ? memory.latestNextSteps() : null,
+    recent: memory.recent(RECENT_MEMORY_ROWS),
+    linked: linkedProjects(memory),
+  }));
+}
+
+/** The graph's counts, or null when `code.db` does not open. */
+function readGraph(root: string): GraphCounts | null {
+  return readCodeDb(root, (db) => (db ? graphCounts(db) : null));
 }

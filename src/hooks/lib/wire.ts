@@ -62,10 +62,14 @@ export type ConsolidationRow = {
   costUsd: number;
 };
 
-/** Whether memory.db opened for reading, or why not. */
-type StoreStatus = "open" | "missing" | "older" | "newer" | "unreadable";
+/** Whether memory.db opened and answers queries, or why not. */
+export type StoreStatus = "open" | "missing" | "older" | "newer" | "unreadable";
 
 export type Tone = "ok" | "warn" | "bad" | "off";
+
+/** A thrown value's message: an Error's `message`, anything else as a string. */
+export const errorMessage = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
 /** Dollars to the cent, or to two significant digits under a cent: one Haiku digest costs about $0.002. */
 export function formatUsd(usd: number): string {
@@ -74,6 +78,9 @@ export function formatUsd(usd: number): string {
 
 /** What a project's capture needs; `fix` is null when nothing does. */
 export type Status = { tone: Tone; label: string; fix: { text: string; command?: string } | null };
+
+/** Whether a project's `code.db` serves: `rebuild` is a corrupt file or another schema version. */
+export type GraphStatus = "open" | "missing" | "rebuild" | "unreadable";
 
 /**
  * One project's capture health; its spool counts only this project's entries. `memory` is
@@ -86,6 +93,8 @@ export type HealthSummary = {
   daemonAlive: boolean;
   spool: { waiting: number; parked: number };
   store: StoreStatus;
+  /** The code graph: its status, the files it holds and the parseable files still awaiting a parse. */
+  graph: { status: GraphStatus; files: number; pending: number };
   memory: {
     observations: number;
     unembedded: number;
@@ -117,22 +126,55 @@ export type UpdateStatus = {
   behind: Array<{ root: string; name: string; vendored: string }>;
 };
 
-const STORE_FIX = {
-  missing: { text: "The first digest creates it." },
-  older: { text: "memory.db predates this version.", command: "crank-mem upgrade" },
-  newer: { text: "memory.db is newer than this version.", command: "crank-mem upgrade" },
+/** What each store status that is not "open" reads as: `note` on the CLI, hooks and dashboard routes, `state` in the `stats` memory row, `fix` in `projectStatus`. */
+export const STORE_TEXT = {
+  missing: {
+    note: "crank-mem: no memory exists yet.",
+    state: "none yet",
+    fix: { text: "The first digest creates it." },
+  },
+  older: {
+    note: "crank-mem: memory.db predates this version; run `crank-mem upgrade`.",
+    state: "older than this version; run crank-mem upgrade",
+    fix: { text: "memory.db predates this version.", command: "crank-mem upgrade" },
+  },
+  newer: {
+    note: "crank-mem: memory.db is newer than this version; run `crank-mem upgrade`.",
+    state: "newer than this version; run crank-mem upgrade",
+    fix: { text: "memory.db is newer than this version.", command: "crank-mem upgrade" },
+  },
   unreadable: {
-    text: "memory.db is not a readable database.",
-    command: "crank-mem restore-memory",
+    note: "crank-mem: .crank/memory.db is not a readable database.",
+    state: "unreadable",
+    fix: { text: "memory.db is not a readable database.", command: "crank-mem restore-memory" },
   },
 } as const;
 
+/** The status a code graph that cannot serve gives the project; null when it serves or is absent. */
+function graphProblem(status: GraphStatus): Status | null {
+  if (status !== "rebuild" && status !== "unreadable") return null;
+  return {
+    tone: "bad",
+    label: "Code graph needs a look",
+    fix: {
+      text:
+        status === "rebuild"
+          ? "code.db is corrupt or from another version."
+          : "code.db is not a readable database.",
+      command: "crank-mem scan",
+    },
+  };
+}
+
 /**
- * The first problem in order of how much capture it stops: digests off or stopped,
+ * The first problem in order of how much it stops: a code graph that needs a rebuild or
+ * cannot be read (hooks and commands use it with digests off), digests off or stopped,
  * a store that does not open, a daemon that is down while entries wait, parked
  * entries, an embedder that is not ready.
  */
 export function projectStatus(h: Omit<HealthSummary, "status">): Status {
+  const graph = graphProblem(h.graph.status);
+  if (graph) return graph;
   if (h.digest === "off")
     return {
       tone: "off",
@@ -155,7 +197,7 @@ export function projectStatus(h: Omit<HealthSummary, "status">): Status {
     return {
       tone: h.store === "missing" ? "off" : "bad",
       label: h.store === "missing" ? "No memory yet" : "Store needs a look",
-      fix: STORE_FIX[h.store],
+      fix: STORE_TEXT[h.store].fix,
     };
   if (!h.daemonAlive && h.spool.waiting > 0)
     return {
@@ -207,6 +249,10 @@ export const USAGE_CHANNELS = [
   "get",
   "outline",
   "unfold",
+  "callers",
+  "callees",
+  "impact",
+  "anatomy",
 ] as const;
 export type UsageChannel = (typeof USAGE_CHANNELS)[number];
 
@@ -229,3 +275,6 @@ export type UsageMetrics = {
   neverSurfacedShare: number | null;
   filesWithoutMemory: { path: string; count: number }[];
 };
+
+/** A git repo read or written outside any crank-mem install (`<crank home>/untouched.json`). */
+export type UntouchedRepo = { root: string; lastSeenMs: number; sessions: string[] };

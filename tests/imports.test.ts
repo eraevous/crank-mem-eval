@@ -1,19 +1,48 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { openCodeDb } from "../src/hooks/lib/code-db.ts";
 import { makeCrankProject, runCli } from "./helpers.ts";
 
 const ONE_LINE = "export const v = 1;\n";
+
+interface GraphFile {
+  imports?: string[];
+  namespaces?: { declares?: string[]; uses?: string[] };
+}
+
+/** What `scan` left in code.db for each file: its repo imports and, for C#, its namespaces, in source order. */
+function readGraph(root: string): Record<string, any> {
+  const opened = openCodeDb(root, "read");
+  expect(opened.status).toBe("open");
+  const db = opened.db!;
+  try {
+    const files: Record<string, GraphFile> = {};
+    for (const row of db.prepare("SELECT path FROM files").all() as { path: string }[])
+      files[row.path] = {};
+    for (const row of db.prepare("SELECT from_path, to_path FROM imports ORDER BY rowid").all() as {
+      from_path: string;
+      to_path: string;
+    }[])
+      (files[row.from_path]!.imports ??= []).push(row.to_path);
+    for (const row of db
+      .prepare("SELECT path, namespace, role FROM namespaces ORDER BY rowid")
+      .all() as { path: string; namespace: string; role: "declares" | "uses" }[]) {
+      const namespaces = (files[row.path]!.namespaces ??= {});
+      (namespaces[row.role] ??= []).push(row.namespace);
+    }
+    return files;
+  } finally {
+    db.close();
+  }
+}
 
 function scanIndex(files: Record<string, string>, outside?: (root: string) => void) {
   const root = makeCrankProject(files);
   outside?.(root);
   const run = runCli(root, ["scan"]);
   expect(run.status).toBe(0);
-  const index = JSON.parse(fs.readFileSync(path.join(root, ".crank/anatomy-index.json"), "utf-8"));
-  const anatomy = fs.readFileSync(path.join(root, ".crank/anatomy.md"), "utf-8");
-  return { root, index, anatomy };
+  return { root, index: { files: readGraph(root) } };
 }
 
 describe("TS/JS imports", () => {
@@ -67,12 +96,11 @@ describe("TS/JS imports", () => {
   files["src/many.ts"] = numbers.map((n) => `import "./m/f${n}";\n`).join("");
   for (const n of numbers) files[`src/m/f${n}.ts`] = ONE_LINE;
   files["src/big.ts"] = 'import { b } from "./b";\n' + "// pad\n".repeat(37450);
-  const { index, anatomy } = scanIndex(files, (root) =>
+  const { index } = scanIndex(files, (root) =>
     fs.writeFileSync(path.join(root, "..", `${outsideName}.ts`), ONE_LINE),
   );
 
   test("resolve and record in source order", () => {
-    expect(index.version).toBe(2);
     expect(index.files["src/a.ts"].imports).toEqual([
       "src/b.ts",
       "src/side.ts",
@@ -108,12 +136,6 @@ describe("TS/JS imports", () => {
     expect(files["src/big.ts"]!.length).toBeGreaterThan(262_144);
     expect(index.files["src/big.ts"]).toBeDefined();
     expect("imports" in index.files["src/big.ts"]).toBe(false);
-  });
-
-  test("anatomy.md never shows imports", () => {
-    expect(anatomy).toContain("`src/side.ts`");
-    const lines = anatomy.split("\n");
-    expect(lines.filter((l) => l.includes("src/a.ts") && l.includes("src/side.ts"))).toEqual([]);
   });
 });
 
@@ -219,11 +241,9 @@ test("an unreadable go.mod costs only the importing file its imports", () => {
     const run = runCli(root, ["scan"]);
     expect(run.status).toBe(0);
     if (process.getuid?.() === 0) return;
-    const index = JSON.parse(
-      fs.readFileSync(path.join(root, ".crank/anatomy-index.json"), "utf-8"),
-    );
-    expect(index.files["cmd/main.go"]).toBeDefined();
-    expect("imports" in index.files["cmd/main.go"]).toBe(false);
+    const files = readGraph(root);
+    expect(files["cmd/main.go"]).toBeDefined();
+    expect("imports" in files["cmd/main.go"]!).toBe(false);
   } finally {
     fs.chmodSync(goMod, 0o644);
   }
@@ -323,31 +343,114 @@ test("C# files record declared and used namespaces, never imports", () => {
   for (const rel of Object.keys(files)) expect("imports" in index.files[rel]).toBe(false);
 });
 
-// crank-mem-eval: import resolution goes through the containment gate (contained.ts; ATTRIBUTION.md).
-test("no import edge or read goes through a symlink out of the project", () => {
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "crank-imports-outside-"));
-  fs.writeFileSync(path.join(outside, "secret.ts"), ONE_LINE);
-  fs.mkdirSync(path.join(outside, "pkg"));
-  fs.writeFileSync(path.join(outside, "pkg", "p.go"), "package p\n");
-  fs.writeFileSync(path.join(outside, "go.mod"), "module example.com/out\n");
-  const { index } = scanIndex(
-    {
-      "src/a.ts": 'import { s } from "./linked";\nimport { b } from "./b";\n',
-      "src/b.ts": ONE_LINE,
-      "go.mod": "module example.com/app\n",
-      "cmd/main.go":
-        'package main\nimport (\n    "example.com/app/pkg"\n    "example.com/app/own"\n)\n',
-      "own/o.go": "package own\n",
-      "mod/x/x.go": 'package x\nimport "example.com/out/pkg"\n',
-      "mod/pkg/p.go": "package p\n",
-    },
-    (root) => {
-      fs.symlinkSync(path.join(outside, "secret.ts"), path.join(root, "src/linked.ts"));
-      fs.symlinkSync(path.join(outside, "pkg"), path.join(root, "pkg"));
-      fs.symlinkSync(path.join(outside, "go.mod"), path.join(root, "mod/go.mod"));
-    },
-  );
-  expect(index.files["src/a.ts"].imports).toEqual(["src/b.ts"]);
-  expect(index.files["cmd/main.go"].imports).toEqual(["own/o.go"]);
-  expect("imports" in index.files["mod/x/x.go"]).toBe(false);
+test("TS/JS aliases resolve through the nearest tsconfig or jsconfig paths and baseUrl", () => {
+  const tsconfig = [
+    "{",
+    "  // comments and trailing commas are allowed",
+    '  "compilerOptions": {',
+    '    "baseUrl": ".",',
+    '    "paths": {',
+    '      "@/*": ["./src/*"],',
+    '      "@/deep/*": ["./other/*"],',
+    '      "@lib/*": ["./lib/*", "./fallback/*"],',
+    '      "exact": ["./src/exact.ts"],',
+    "    },",
+    "  } /* end */,",
+    "}",
+  ].join("\n");
+  const { index } = scanIndex({
+    "web/tsconfig.json": tsconfig,
+    "web/src/app.ts": [
+      'import { api } from "@/api";',
+      'import { x } from "@/deep/x";',
+      'import { util } from "@lib/util";',
+      'import exact from "exact";',
+      'import { Button } from "components/button";',
+      'import React from "react";',
+      'import { gone } from "@/missing";',
+      'import out from "@/../../../outside";',
+      "",
+    ].join("\n"),
+    "web/src/api.ts": ONE_LINE,
+    "web/src/deep/x.ts": ONE_LINE,
+    "web/other/x.ts": ONE_LINE,
+    "web/fallback/util.ts": ONE_LINE,
+    "web/src/exact.ts": ONE_LINE,
+    "web/components/button.tsx": ONE_LINE,
+    "server/main.ts": 'import { api } from "@/api";\n',
+    "js/jsconfig.json": '{ "compilerOptions": { "paths": { "~/*": ["./lib/*"] } } }',
+    "js/main.js": 'import { x } from "~/x";\nimport y from "lib/x";\n',
+    "js/lib/x.js": ONE_LINE,
+  });
+  expect(index.files["web/src/app.ts"].imports).toEqual([
+    "web/src/api.ts",
+    "web/other/x.ts",
+    "web/fallback/util.ts",
+    "web/src/exact.ts",
+    "web/components/button.tsx",
+  ]);
+  expect(index.files["server/main.ts"]).not.toHaveProperty("imports");
+  expect(index.files["js/main.js"].imports).toEqual(["js/lib/x.js"]);
+});
+
+test("an alias capture holding a $ replacement pattern is substituted literally", () => {
+  // String.replace expands `$&`, `$'` and `$$` in a string replacement; the capture is the import's own text.
+  const { index } = scanIndex({
+    "tsconfig.json": '{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }',
+    "main.ts": 'import a from "@/$&a";\nimport b from "@/$$b";\n',
+    "src/$&a.ts": ONE_LINE,
+    "src/$$b.ts": ONE_LINE,
+  });
+  expect(index.files["main.ts"].imports).toEqual(["src/$&a.ts", "src/$$b.ts"]);
+});
+
+test("a named import also links the file declaring each name behind the module's re-exports", () => {
+  const { index } = scanIndex({
+    "src/index.ts": [
+      'export { alpha } from "./alpha";',
+      'export { beta as renamed } from "./beta";',
+      'export * from "./star";',
+      'export * from "./dup1";',
+      'export * from "./dup2";',
+      'export * as ns from "./nsmod";',
+      'export { chained } from "./hop1";',
+      "export const local = 1;",
+      "",
+    ].join("\n"),
+    "src/alpha.ts": "export function alpha() {}\n",
+    "src/beta.ts": "export const beta = 1;\n",
+    "src/star.ts": 'export { gamma } from "./deep/gamma";\nexport class Star {}\n',
+    "src/deep/gamma.ts": "export const gamma = 1;\n",
+    "src/dup1.ts": "export const twice = 1;\n",
+    "src/dup2.ts": "export const twice = 2;\n",
+    "src/nsmod.ts": ONE_LINE,
+    "src/hop1.ts": 'export { chained } from "./hop2";\n',
+    "src/hop2.ts": "const chained = 1;\nexport { chained };\n",
+    "src/use.ts": [
+      "import {",
+      "  alpha,",
+      "  renamed as r,",
+      "  Star,",
+      "  gamma,",
+      "  twice,",
+      "  ns,",
+      "  chained,",
+      "  local,",
+      '} from "./index";',
+      'import type { alpha as a2 } from "./index";',
+      'import "./from-side";',
+      "",
+    ].join("\n"),
+    "src/from-side.ts": ONE_LINE,
+  });
+  expect(index.files["src/use.ts"].imports).toEqual([
+    "src/index.ts",
+    "src/alpha.ts",
+    "src/beta.ts",
+    "src/star.ts",
+    "src/deep/gamma.ts",
+    "src/nsmod.ts",
+    "src/hop2.ts",
+    "src/from-side.ts",
+  ]);
 });

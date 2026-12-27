@@ -1,12 +1,22 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fullScan, refreshIndex, walkProject } from "../src/hooks/lib/scanner.ts";
+import type * as sqlite from "node:sqlite";
+import { fileFacts, walkProject } from "../src/hooks/lib/scanner.ts";
+import { openCodeDb, refreshFileFacts } from "../src/hooks/lib/code-db.ts";
 import { defaultConfig } from "../src/hooks/lib/config.ts";
-import { SYMBOL_MIN_TOKENS } from "../src/hooks/lib/symbols.ts";
-import { git, gitCommit } from "./helpers.ts";
+import {
+  git,
+  gitCommit,
+  makeCrankProject,
+  runCli,
+  runHook,
+  setMtime,
+  withReadOnlyCodeDb,
+} from "./helpers.ts";
+import { claudePostWrite, claudeSessionStart, codexApplyPatch } from "./fixtures/payloads.ts";
 
 function makeProject(files: Record<string, string>): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "crank-scan-"));
@@ -34,29 +44,14 @@ describe("walkProject", () => {
       "pnpm-lock.yaml": "lockfileVersion: 9",
       "web/package-lock.json": "{}",
     });
-    const files = walkProject(root, defaultConfig()).files;
-    expect(files.sort()).toEqual(["README.md", "src/a.ts"]);
+    expect(walkProject(root, defaultConfig()).sort()).toEqual(["README.md", "src/a.ts"]);
   });
 
-  test("outside git, caps at max_files and records truncation without a count", () => {
+  test("outside git, lists every file in path order with no cap", () => {
     const files: Record<string, string> = {};
-    for (let i = 0; i < 20; i++) files[`f${String(i).padStart(2, "0")}.ts`] = "x";
+    for (let i = 0; i < 600; i++) files[`f${String(i).padStart(3, "0")}.ts`] = "x";
     const root = makeProject(files);
-    expect(walkProject(root, { ...defaultConfig(), max_files: 5 })).toEqual({
-      files: ["f00.ts", "f01.ts", "f02.ts", "f03.ts", "f04.ts"],
-      truncated: true,
-      candidateCount: null,
-    });
-    const all = walkProject(root, { ...defaultConfig(), max_files: 20 });
-    expect(all.truncated).toBe(false);
-    expect(all.candidateCount).toBe(20);
-  });
-
-  test("oversized files survive the stat-free walk but are not indexed", () => {
-    const root = makeProject({ "big.ts": "x".repeat(100), "small.ts": "x" });
-    const config = { ...defaultConfig(), max_file_size_bytes: 50 };
-    expect(walkProject(root, config).files.sort()).toEqual(["big.ts", "small.ts"]);
-    expect(Object.keys(fullScan(root, config).files)).toEqual(["small.ts"]);
+    expect(walkProject(root, defaultConfig())).toEqual(Object.keys(files));
   });
 });
 
@@ -67,7 +62,7 @@ describe("walkProject in a git repo", () => {
     return root;
   }
 
-  test("lists git's files, ranks first-party code ahead of vendored code, and cuts at max_files", () => {
+  test("lists git's files, ranks first-party code ahead of vendored code, and takes every one", () => {
     const root = makeRepo({
       ".gitignore": "ignored/\n",
       "ignored/x.ts": "x",
@@ -80,11 +75,15 @@ describe("walkProject in a git repo", () => {
       "notes.md": "untracked",
     });
     git(root, "add", ".gitignore", "deps_src", "src", "README.md");
-    expect(walkProject(root, { ...defaultConfig(), max_files: 5 })).toEqual({
-      files: ["src/a.ts", "src/b.ts", "src/c.ts", "README.md", "notes.md"],
-      truncated: true,
-      candidateCount: 7,
-    });
+    expect(walkProject(root, defaultConfig())).toEqual([
+      "src/a.ts",
+      "src/b.ts",
+      "src/c.ts",
+      "README.md",
+      "notes.md",
+      "deps_src/a.ts",
+      "deps_src/b.ts",
+    ]);
   });
 
   test("a listing past 1 MiB still comes from git", () => {
@@ -101,11 +100,7 @@ describe("walkProject in a git repo", () => {
       input: entries,
     });
     expect(r.status).toBe(0);
-    expect(walkProject(root, defaultConfig())).toEqual({
-      files: ["src/a.ts"],
-      truncated: false,
-      candidateCount: 12_001,
-    });
+    expect(walkProject(root, defaultConfig())).toEqual(["src/a.ts"]);
   });
 
   test("a conflicted path git lists once per stage counts once", () => {
@@ -120,19 +115,7 @@ describe("walkProject in a git repo", () => {
         .split("\n")
         .filter((l) => l === "a.ts"),
     ).toHaveLength(3);
-    expect(walkProject(root, { ...defaultConfig(), max_files: 3 })).toEqual({
-      files: ["a.ts", "b.ts", "c.ts"],
-      truncated: false,
-      candidateCount: 3,
-    });
-  });
-
-  test("an oversized file takes no max_files slot", () => {
-    const root = makeRepo({ "src/a.ts": "x".repeat(100), "src/b.ts": "x", "src/c.ts": "x" });
-    git(root, "add", ".");
-    const config = { ...defaultConfig(), max_files: 2, max_file_size_bytes: 50 };
-    expect(walkProject(root, config).files).toEqual(["src/b.ts", "src/c.ts"]);
-    expect(Object.keys(fullScan(root, config).files)).toEqual(["src/b.ts", "src/c.ts"]);
+    expect(walkProject(root, defaultConfig())).toEqual(["a.ts", "b.ts", "c.ts"]);
   });
 
   test("a tracked symlink is not a file to index", () => {
@@ -140,62 +123,34 @@ describe("walkProject in a git repo", () => {
     const outside = makeProject({ "secret.txt": "outside the project" });
     fs.symlinkSync(path.join(outside, "secret.txt"), path.join(root, "link.txt"));
     git(root, "add", ".");
-    expect(walkProject(root, defaultConfig()).files).toEqual(["src/a.ts"]);
+    expect(walkProject(root, defaultConfig())).toEqual(["src/a.ts"]);
   });
 });
 
-describe("fullScan", () => {
-  test("indexes with descriptions, tokens, symbols for big files", () => {
+describe("fileFacts", () => {
+  test("reads a file's description, tokens, size and mtime, and flags a generated file", () => {
     const bigTs =
       "/** Widget engine. */\n" +
       Array.from({ length: 60 }, (_, i) => `export function w${i}() { return ${i}; }`).join("\n");
-    const root = makeProject({ "src/big.ts": bigTs, "notes.md": "# Notes\nbody" });
-    const index = fullScan(root, defaultConfig());
-    expect(index.meta.fileCount).toBe(2);
-    const big = index.files["src/big.ts"]!;
+    const root = makeProject({
+      "src/big.ts": bigTs,
+      "notes.md": "# Notes\nbody",
+      "api/gen/models.go": "// Code generated by sqlc. DO NOT EDIT.\n\npackage gen\n",
+      "api/auth.go": "package api\n",
+    });
+    setMtime(path.join(root, "src/big.ts"), 1_700_000_000_000);
+    const big = fileFacts(root, "src/big.ts", defaultConfig())!;
     expect(big.description).toBe("Widget engine.");
     expect(big.tokens).toBeGreaterThan(300);
-    expect(big.symbols!.length).toBeGreaterThan(0);
-    expect(index.files["notes.md"]!.description).toBe("Notes");
-  });
-
-  test("omits symbols for test, spec and generated files but keeps their descriptions", () => {
-    const body = Array.from(
-      { length: 100 },
-      (_, i) => `export function w${i}() { return ${i}; }`,
-    ).join("\n");
-    const goBody =
-      "package api\n" +
-      Array.from({ length: 100 }, (_, i) => `func W${i}() int { return ${i} }`).join("\n");
-    const pyBody = Array.from({ length: 100 }, (_, i) => `def test_w${i}():\n    assert ${i}`).join(
-      "\n",
-    );
-    const root = makeProject({
-      "src/widget.ts": body,
-      "src/api.py": pyBody,
-      "api/auth.go": goBody,
-      "src/widget.test.ts": body,
-      "src/widget.spec.ts": body,
-      "src/__tests__/widget.ts": body,
-      "tests/test_api.py": pyBody,
-      "api/auth_test.go": goBody,
-      "api/gen/models.go": "// Code generated by sqlc. DO NOT EDIT.\n\n" + goBody,
+    expect(big.size).toBe(Buffer.byteLength(bigTs));
+    expect(big.mtimeMs).toBe(1_700_000_000_000);
+    expect(big.generated).toBe(false);
+    expect(fileFacts(root, "notes.md", defaultConfig())!.description).toBe("Notes");
+    expect(fileFacts(root, "api/gen/models.go", defaultConfig())).toMatchObject({
+      generated: true,
+      description: "Code generated by sqlc. DO NOT EDIT.",
     });
-    const files = fullScan(root, defaultConfig()).files;
-    for (const rel of ["src/widget.ts", "src/api.py", "api/auth.go"])
-      expect(files[rel]!.symbols!.length).toBeGreaterThan(0);
-    for (const rel of [
-      "src/widget.test.ts",
-      "src/widget.spec.ts",
-      "src/__tests__/widget.ts",
-      "tests/test_api.py",
-      "api/auth_test.go",
-      "api/gen/models.go",
-    ]) {
-      expect(files[rel]!.tokens).toBeGreaterThanOrEqual(SYMBOL_MIN_TOKENS);
-      expect(files[rel]!.symbols).toBeUndefined();
-    }
-    expect(files["api/gen/models.go"]!.description).toBe("Code generated by sqlc. DO NOT EDIT.");
+    expect(fileFacts(root, "api/auth.go", defaultConfig())!.generated).toBe(false);
   });
 
   test("skips files with a NUL byte in the first 8,000 bytes", () => {
@@ -204,90 +159,208 @@ describe("fullScan", () => {
       "late-nul.txt": "x".repeat(8000) + "\0",
       "plain.txt": "hello",
     });
-    expect(Object.keys(fullScan(root, defaultConfig()).files).sort()).toEqual([
-      "late-nul.txt",
-      "plain.txt",
-    ]);
+    const config = defaultConfig();
+    expect(fileFacts(root, "blob.dat", config)).toBeNull();
+    expect(fileFacts(root, "late-nul.txt", config)).not.toBeNull();
+    expect(fileFacts(root, "plain.txt", config)).not.toBeNull();
+  });
+
+  test("gives nothing for a sensitive, excluded, oversized, missing or unreadable path", () => {
+    const root = makeProject({
+      ".env": "SECRET=1",
+      "node_modules/p/i.js": "x",
+      "big.ts": "x".repeat(100),
+      "locked.ts": "x",
+      "ok.ts": "x",
+    });
+    const config = { ...defaultConfig(), max_file_size_bytes: 50 };
+    const locked = path.join(root, "locked.ts");
+    fs.chmodSync(locked, 0o000);
+    try {
+      for (const rel of [".env", "node_modules/p/i.js", "big.ts", "missing.ts", "locked.ts"])
+        expect(fileFacts(root, rel, config)).toBeNull();
+    } finally {
+      fs.chmodSync(locked, 0o644);
+    }
+    expect(fileFacts(root, "ok.ts", config)).not.toBeNull();
+  });
+
+  // REQ-CRK-FILEFACTS-CONFINEMENT: one descriptor for the whole operation (Kate, round 9). In-process,
+  // since no black-box run can see a second open: bun's spyOn on the namespace reaches the modules'
+  // `import * as fs` calls (it counted describe.ts's reopen before the fix).
+  test("opens the file once: the description comes from the admitted bytes", () => {
+    const root = makeProject({
+      "notes.md": "# Notes\nbody",
+      "src/w.ts": "/** Widget engine. */\nexport const w = 1;\n",
+      "package.json": '{"description":"My tool"}',
+    });
+    const opens = spyOn(fs, "openSync");
+    try {
+      for (const [rel, description] of [
+        ["notes.md", "Notes"],
+        ["src/w.ts", "Widget engine."],
+        ["package.json", "My tool"],
+      ] as const) {
+        opens.mockClear();
+        expect(fileFacts(root, rel, defaultConfig())!.description).toBe(description);
+        const paths = opens.mock.calls.map((c) => String(c[0]));
+        expect(paths).toEqual([fs.realpathSync(path.join(root, rel))]);
+      }
+    } finally {
+      opens.mockRestore();
+    }
   });
 });
 
-describe("walk metadata", () => {
-  test("fullScan records truncation and the candidate count; refreshIndex clears truncation once it no longer applies", () => {
-    const root = makeProject({ "a.ts": "x", "b.ts": "x", "c.ts": "x" });
+describe("ownership", () => {
+  /** P: a git repo holding a nested project, a nested clone and a submodule. */
+  function makeOwnersRepo(): string {
+    const root = makeProject({
+      "src/a.ts": "export const a = 1;",
+      "pkg/.crank/config.json": "{}",
+      "pkg/x.ts": "export const x = 1;",
+      "clones/u/y.ts": "export const y = 1;",
+      "vendor/m/.git": "gitdir: ../../.git/modules/m\n",
+      "vendor/m/x.ts": "export const m = 1;",
+    });
     git(root, "init", "-q");
-    const config = { ...defaultConfig(), max_files: 2 };
-    const index = fullScan(root, config);
-    expect(index.meta.truncated).toBe(true);
-    expect(index.meta.candidateCount).toBe(3);
-    fs.unlinkSync(path.join(root, "c.ts"));
-    const result = refreshIndex(root, config, index, 5000);
-    expect(result.index.meta.truncated).toBeUndefined();
-    expect(result.index.meta.candidateCount).toBe(2);
+    git(path.join(root, "clones/u"), "init", "-q");
+    fs.mkdirSync(path.join(root, ".git/modules/m"), { recursive: true });
+    return root;
+  }
+
+  /** Q: no git, no install, holding a nested project and a nested repo. */
+  function makeOwnersTree(extra: Record<string, string>): string {
+    return makeProject({
+      "q1.ts": "export const q1 = 1;",
+      "q2.ts": "export const q2 = 1;",
+      "child/.crank/config.json": "{}",
+      "child/c.ts": "export const c = 1;",
+      "repo/.git/HEAD": "ref: refs/heads/main\n",
+      "repo/r.ts": "export const r = 1;",
+      ...extra,
+    });
+  }
+
+  test("a walk leaves out files another project or repo owns, and stops there", () => {
+    expect(walkProject(makeOwnersRepo(), defaultConfig()).sort()).toEqual([
+      "src/a.ts",
+      "vendor/m/x.ts",
+    ]);
+
+    const extra: Record<string, string> = {};
+    for (let i = 1; i <= 5; i++) extra[`child/f${i}.ts`] = `export const f${i} = 1;`;
+    expect(walkProject(makeOwnersTree(extra), defaultConfig()).sort()).toEqual(["q1.ts", "q2.ts"]);
   });
 });
 
-describe("refreshIndex", () => {
+/** A fresh code.db for `root`, closed by the test's `finally`. */
+function openFacts(root: string): sqlite.DatabaseSync {
+  fs.mkdirSync(path.join(root, ".crank"), { recursive: true });
+  const opened = openCodeDb(root, "write");
+  expect(opened.status).toBe("open");
+  return opened.db!;
+}
+
+const filesIn = (db: sqlite.DatabaseSync): string[] =>
+  (db.prepare("SELECT path FROM files ORDER BY path").all() as { path: string }[]).map(
+    (row) => row.path,
+  );
+
+describe("refreshFileFacts", () => {
   test("detects changed, added, deleted", () => {
     const root = makeProject({ "a.ts": "const a = 1;", "b.ts": "const b = 1;" });
     const config = defaultConfig();
-    const index = fullScan(root, config);
+    const db = openFacts(root);
+    try {
+      expect(refreshFileFacts(root, config, db, Infinity)).toMatchObject({ added: 2 });
 
-    // change a (content + size), add c, delete b
-    fs.writeFileSync(path.join(root, "a.ts"), "const a = 12345; // changed now");
-    fs.writeFileSync(path.join(root, "c.ts"), "const c = 1;");
-    fs.unlinkSync(path.join(root, "b.ts"));
+      // change a (content + size), add c and d, delete b
+      fs.writeFileSync(path.join(root, "a.ts"), "const a = 12345; // changed now");
+      fs.writeFileSync(path.join(root, "c.ts"), "const c = 1;");
+      fs.writeFileSync(path.join(root, "d.ts"), "const d = 1;");
+      fs.unlinkSync(path.join(root, "b.ts"));
 
-    const result = refreshIndex(root, config, index, 5000);
-    expect(result.changed).toBe(1);
-    expect(result.added).toBe(1);
-    expect(result.removed).toBe(1);
-    expect(result.partial).toBe(false);
-    expect(Object.keys(result.index.files).sort()).toEqual(["a.ts", "c.ts"]);
+      expect(refreshFileFacts(root, config, db, Infinity)).toEqual({
+        changed: 1,
+        added: 2,
+        removed: 1,
+        partial: false,
+      });
+      expect(filesIn(db)).toEqual(["a.ts", "c.ts", "d.ts"]);
+    } finally {
+      db.close();
+    }
   });
 
-  test("unchanged files are not re-extracted", () => {
-    const root = makeProject({ "a.ts": "const a = 1;" });
-    const config = defaultConfig();
-    const index = fullScan(root, config);
-    // A sentinel no analysis would ever produce: re-extraction overwrites the
-    // whole entry, so its survival is the observation. (mtimeMs cannot serve —
-    // it is copied from the file's stat and is identical either way.)
-    index.files["a.ts"]!.description = "SENTINEL — not re-extracted";
-    const result = refreshIndex(root, config, index, 5000);
-    expect(result.changed).toBe(0);
-    expect(result.index.files["a.ts"]!.description).toBe("SENTINEL — not re-extracted");
+  test("unchanged files are not read again", () => {
+    const root = makeCrankProject({ "a.ts": "/** Alpha. */\nconst x = 1;\n" });
+    const file = path.join(root, "a.ts");
+    const start = () =>
+      runHook("src/hooks/session-start.ts", JSON.stringify(claudeSessionStart(root)));
+    const described = () => withReadOnlyCodeDb(root, () => runCli(root, ["anatomy"]).stdout);
+    const stamp = fs.statSync(file).mtimeMs - 5000;
+    setMtime(file, stamp);
+    expect(start().status).toBe(0);
+    expect(described()).toContain("`a.ts` — Alpha.");
+
+    // Same size, new text, the old mtime: a refresh that reads the file again would show "Omega."
+    fs.writeFileSync(file, "/** Omega. */\nconst x = 1;\n");
+    setMtime(file, stamp);
+    expect(start().status).toBe(0);
+    expect(described()).toContain("`a.ts` — Alpha.");
+
+    setMtime(file, stamp + 2000);
+    expect(start().status).toBe(0);
+    expect(described()).toContain("`a.ts` — Omega.");
   });
 
-  test("drops the stale entry when a file grows past max_file_size_bytes", () => {
+  test("drops a file once it grows past max_file_size_bytes", () => {
     const root = makeProject({ "a.ts": "const a = 1;" });
     const config = { ...defaultConfig(), max_file_size_bytes: 50 };
-    const index = fullScan(root, config);
-    expect(index.files["a.ts"]).toBeDefined();
-    fs.writeFileSync(path.join(root, "a.ts"), "x".repeat(100));
-    const result = refreshIndex(root, config, index, 5000);
-    expect(result.index.files["a.ts"]).toBeUndefined();
-    expect(result.removed).toBe(1);
+    const db = openFacts(root);
+    try {
+      refreshFileFacts(root, config, db, Infinity);
+      expect(filesIn(db)).toEqual(["a.ts"]);
+      fs.writeFileSync(path.join(root, "a.ts"), "x".repeat(100));
+      expect(refreshFileFacts(root, config, db, Infinity).removed).toBe(1);
+      expect(filesIn(db)).toEqual([]);
+    } finally {
+      db.close();
+    }
   });
 
-  test("zero budget marks partial", () => {
-    const root = makeProject({ "a.ts": "const a = 1;" });
+  test("an expired deadline marks partial, reads no new file and still drops deleted ones", () => {
+    const root = makeProject({ "a.ts": "const a = 1;", "gone.ts": "const g = 1;" });
     const config = defaultConfig();
-    const result = refreshIndex(
-      root,
-      config,
-      { version: 1, meta: { lastScanned: null, fileCount: 0 }, files: {} },
-      -1,
-    );
-    expect(result.partial).toBe(true);
-    expect(result.index.meta.partial).toBe(true);
+    const db = openFacts(root);
+    try {
+      refreshFileFacts(root, config, db, Infinity);
+      fs.unlinkSync(path.join(root, "gone.ts"));
+      fs.writeFileSync(path.join(root, "new.ts"), "const n = 1;");
+      const result = refreshFileFacts(root, config, db, 0);
+      expect(result).toMatchObject({ partial: true, removed: 1, added: 0 });
+      expect(filesIn(db)).toEqual(["a.ts"]);
+    } finally {
+      db.close();
+    }
   });
 });
 
 describe("churn and write pins", () => {
-  test("ranks by commits, skips commits touching more than 50 files, and reuses the list while HEAD stays put", () => {
+  const start = (root: string) =>
+    runHook("src/hooks/session-start.ts", JSON.stringify(claudeSessionStart(root)));
+  /** The files `crank-mem anatomy` lists under Most active files, as the hooks left them. */
+  const mostActive = (root: string): string[] => {
+    const out = withReadOnlyCodeDb(root, () => runCli(root, ["anatomy"]).stdout);
+    const section = out.split("## Most active files")[1]?.split("## All files")[0] ?? "";
+    return [...section.matchAll(/^- `([^`]+)`/gm)].map((m) => m[1]!);
+  };
+
+  test("ranks by commits and skips commits touching more than 50 files", () => {
     const bulk: Record<string, string> = {};
     for (let i = 0; i < 51; i++) bulk[`vendor/v${i}.ts`] = "x";
-    const root = makeProject({ "src/a.ts": "x", "src/b.ts": "x", ...bulk });
+    const root = makeCrankProject({ "src/a.ts": "x", "src/b.ts": "x", ...bulk });
     git(root, "init", "-q");
     gitCommit(root, "bulk");
     fs.writeFileSync(path.join(root, "src/b.ts"), "y");
@@ -295,73 +368,32 @@ describe("churn and write pins", () => {
     fs.writeFileSync(path.join(root, "src/b.ts"), "z");
     fs.writeFileSync(path.join(root, "src/a.ts"), "z");
     gitCommit(root, "a and b");
-    const config = defaultConfig();
-    const index = fullScan(root, config);
-    const head = git(root, "rev-parse", "HEAD").trim();
-    expect(index.meta.churn).toEqual({ head, paths: ["src/b.ts", "src/a.ts"] });
-
-    // A cached list for the current HEAD is trusted as is; a new commit replaces it.
-    index.meta.churn = { head, paths: ["src/a.ts"] };
-    expect(refreshIndex(root, config, index, 5000).index.meta.churn!.paths).toEqual(["src/a.ts"]);
-    fs.writeFileSync(path.join(root, "src/a.ts"), "w");
-    gitCommit(root, "a");
-    expect(refreshIndex(root, config, index, 5000).index.meta.churn!.paths).toEqual([
-      "src/a.ts",
-      "src/b.ts",
-    ]);
+    expect(start(root).status).toBe(0);
+    expect(mostActive(root)).toEqual(["src/b.ts", "src/a.ts"]);
   });
 
-  // `--relative` in activity.ts → churnFor (aegis/safety-fixes; see ATTRIBUTION.md): a project
-  // rooted in a monorepo subdirectory counts only its own subtree, under the names its index
-  // uses, so a busy sibling package never crowds its own files out of the list.
-  test("a monorepo subdirectory project counts only its own files, named relative to it", () => {
-    const root = makeProject({
-      "pkg/src/a.ts": "x",
-      "pkg/src/b.ts": "x",
-      "other/hot.ts": "x",
-      "top.ts": "x",
-    });
-    git(root, "init", "-q");
-    gitCommit(root, "initial");
-    for (const content of ["1", "2", "3"]) {
-      fs.writeFileSync(path.join(root, "other/hot.ts"), content);
-      fs.writeFileSync(path.join(root, "top.ts"), content);
-      gitCommit(root, `sibling ${content}`);
+  test("keeps at most 100 write pins, dropping the least recently written", () => {
+    const root = makeCrankProject({ "old.ts": "export const old = 1;\n" });
+    // The oldest file is written most, so it tops the list unless the pin cap drops it.
+    setMtime(path.join(root, "old.ts"), new Date(2020, 0, 1).getTime());
+    for (let i = 0; i < 3; i++)
+      runHook(
+        "src/hooks/post-write.ts",
+        JSON.stringify(claudePostWrite(root, path.join(root, "old.ts"))),
+      );
+    const added: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const rel = `f${String(i).padStart(3, "0")}.ts`;
+      fs.writeFileSync(path.join(root, rel), `export const v${i} = ${i};\n`);
+      added.push(`*** Add File: ${path.join(root, rel)}`, "+x");
     }
-    fs.writeFileSync(path.join(root, "pkg/src/b.ts"), "y");
-    gitCommit(root, "b");
-    const project = path.join(root, "pkg");
-    const index = fullScan(project, defaultConfig());
-    expect(index.meta.churn).toEqual({
-      head: git(root, "rev-parse", "HEAD").trim(),
-      paths: ["src/b.ts", "src/a.ts"],
-    });
-  });
-
-  test("leaves files the index may not hold, such as lockfiles and secrets, off the list", () => {
-    const root = makeProject({ "src/a.ts": "x", "pnpm-lock.yaml": "x", ".env": "SECRET=1" });
-    git(root, "init", "-q");
-    git(root, "add", "-f", ".env");
-    gitCommit(root, "initial");
-    for (const content of ["1", "2"]) {
-      fs.writeFileSync(path.join(root, "pnpm-lock.yaml"), content);
-      fs.writeFileSync(path.join(root, ".env"), `SECRET=${content}`);
-      git(root, "add", "-f", ".env");
-      gitCommit(root, `deps ${content}`);
-    }
-    expect(fullScan(root, defaultConfig()).meta.churn!.paths).toEqual(["src/a.ts"]);
-  });
-
-  test("a refresh keeps at most 100 pins, dropping the least recently written", () => {
-    const files: Record<string, string> = {};
-    for (let i = 0; i < 101; i++) files[`f${String(i).padStart(3, "0")}.ts`] = "x";
-    const root = makeProject(files);
-    fs.utimesSync(path.join(root, "f050.ts"), new Date(2020, 0, 1), new Date(2020, 0, 1));
-    const config = defaultConfig();
-    const index = fullScan(root, config);
-    for (const entry of Object.values(index.files)) entry.writeCount = 1;
-    const after = refreshIndex(root, config, index, 5000).index;
-    expect(after.files["f050.ts"]!.writeCount).toBeUndefined();
-    expect(Object.values(after.files).filter((e) => e.writeCount === 1).length).toBe(100);
+    const patch = ["*** Begin Patch", ...added, "*** End Patch"].join("\n");
+    expect(
+      runHook("src/hooks/post-write.ts", JSON.stringify(codexApplyPatch(root, patch))).status,
+    ).toBe(0);
+    expect(start(root).status).toBe(0);
+    const active = mostActive(root);
+    expect(active).toHaveLength(25);
+    expect(active).not.toContain("old.ts");
   });
 });

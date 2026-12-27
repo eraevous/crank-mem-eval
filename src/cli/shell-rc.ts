@@ -4,8 +4,8 @@ import * as path from "node:path";
 // The marked block `self-install` adds to a shell's startup file to put the
 // bin dir on PATH, and `self-uninstall` removes.
 
-export const RC_START = "# >>> crank-mem >>>";
-export const RC_END = "# <<< crank-mem <<<";
+const RC_START = "# >>> crank-mem >>>";
+const RC_END = "# <<< crank-mem <<<";
 
 const RC_FILES = [".zshrc", ".bashrc", ".bash_profile", ".profile", ".config/fish/config.fish"];
 
@@ -34,16 +34,16 @@ export function rcTarget(
   }
 }
 
-// The bin dir is quoted as one literal word, so spaces, `$` and backquotes in it are never split or
-// expanded when the startup file runs (crank-mem-eval; Copilot review on PR #8).
+// Added in our line (see ATTRIBUTION.md): the bin dir is quoted as one literal word, so spaces,
+// `$` and backquotes in it are never split or expanded when the startup file runs.
 
 /** `s` as one POSIX shell word with no expansion: single quotes, each `'` written as `'\''`. */
-export function posixQuote(s: string): string {
+function posixQuote(s: string): string {
   return `'${s.replaceAll("'", `'\\''`)}'`;
 }
 
 /** `s` as one fish word with no expansion: single quotes, with `\` and `'` backslash-escaped. */
-export function fishQuote(s: string): string {
+function fishQuote(s: string): string {
   return `'${s.replace(/[\\']/g, "\\$&")}'`;
 }
 

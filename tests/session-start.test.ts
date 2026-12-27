@@ -2,31 +2,37 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   REPO_ROOT,
-  childEnv,
   enableDebugConfig,
+  fakeCloneRoot,
   git,
-  gitCommit,
+  killDaemon,
   makeCrankHome,
   makeCrankProject,
   plantMemory,
+  readDaemon,
   readDebugLog,
+  runCli,
   runHook,
   seedMemory,
   spoolEntry,
   stopDigests,
+  tempDir,
+  withReadOnlyCodeDb,
 } from "./helpers.ts";
 import { defaultConfig, saveConfig } from "../src/hooks/lib/config.ts";
 import { CODE_BULLET, RECALL_BULLET } from "../src/hooks/lib/injection.ts";
-import { MEMORY_NEWER_NOTE, formatLine, memoryPath, openMemory } from "../src/hooks/lib/memory.ts";
-import { claudeSessionStart, codexSessionStart } from "./fixtures/payloads.ts";
+import { formatLine, openStoreForWrite, readStoreSync } from "../src/hooks/lib/memory.ts";
+import { STORE_TEXT } from "../src/hooks/lib/wire.ts";
+import { claudeSessionStart, claudeSubagentStart, codexSessionStart } from "./fixtures/payloads.ts";
+import { workspace } from "./workspace.ts";
 
 const HOOK = "src/hooks/session-start.ts";
 
 describe("session-start hook (black-box)", () => {
-  test("Claude payload: exit 0, injects context, refreshes index", () => {
+  test("Claude payload: exit 0, injects context, refreshes code.db", () => {
     const root = makeCrankProject({
       "src/app.ts": "/** App entry. */\nexport const app = 1;\n",
       "README.md": "# Demo project\n",
@@ -38,61 +44,30 @@ describe("session-start hook (black-box)", () => {
     const ctx: string = out.hookSpecificOutput.additionalContext;
     expect(ctx).toContain("crank-mem (project memory)");
     // The scan's result reaches the model as a count and a pointer, not a listing.
-    expect(ctx).toContain("`.crank/anatomy.md` indexes 2 file(s)");
-    expect(ctx).toContain("That is every indexable file in the project.");
+    expect(ctx).toContain("`crank-mem anatomy [<dir>]` lists the project's 2 file(s) with");
     expect(ctx).not.toContain("`app.ts`");
-    // index + anatomy.md were written
-    const index = JSON.parse(
-      fs.readFileSync(path.join(root, ".crank/anatomy-index.json"), "utf-8"),
-    );
-    expect(index.meta.fileCount).toBe(2);
-    expect(fs.existsSync(path.join(root, ".crank/anatomy.md"))).toBe(true);
+    // code.db was written, and no anatomy file with it
+    expect(fs.existsSync(path.join(root, ".crank/code.db"))).toBe(true);
+    // A read-only store makes `anatomy` answer without refreshing, so what it lists was written by the hook.
+    const listing = withReadOnlyCodeDb(root, () => runCli(root, ["anatomy"]));
+    expect(listing.status).toBe(0);
+    expect([...listing.stdout.matchAll(/^- `([^`]+)`/gm)].map((m) => m[1])).toEqual([
+      "README.md",
+      "src/app.ts",
+    ]);
+    expect(
+      fs.readdirSync(path.join(root, ".crank")).filter((n) => n.startsWith("anatomy")),
+    ).toEqual([]);
     // Debug logging is off by default.
     expect(fs.existsSync(path.join(root, ".crank/debug.log"))).toBe(false);
   });
 
-  test("in a git repo the refresh skips gitignored files and records truncation", () => {
+  test("the pointer names source languages with no grammar, says what is still parsing, and reads the same for both agents", () => {
     const root = makeCrankProject({
-      ".gitignore": "reports/\n",
-      "reports/mutation.html": "<html>huge</html>",
-      "a.ts": "x",
-      "b.ts": "x",
-      "c.ts": "x",
-    });
-    git(root, "init", "-q");
-    saveConfig(path.join(root, ".crank"), { ...defaultConfig(), max_files: 2 });
-    const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)));
-    expect(run.status).toBe(0);
-    const index = JSON.parse(
-      fs.readFileSync(path.join(root, ".crank/anatomy-index.json"), "utf-8"),
-    );
-    expect(Object.keys(index.files).sort()).toEqual(["a.ts", "b.ts"]);
-    expect(index.meta.truncated).toBe(true);
-    expect(index.meta.candidateCount).toBe(3);
-    // The pointer states the cap instead of claiming the whole project.
-    const ctx: string = JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
-    expect(ctx).toContain("`.crank/anatomy.md` indexes 2 of 3 file(s)");
-    expect(ctx).toContain(
-      "It is capped at max_files, active files first, then first-party source:",
-    );
-    expect(ctx).toContain("a file missing from it may still exist.");
-    expect(ctx).not.toContain("every indexable file");
-  });
-
-  test("outside git a capped index says the walk went by path and gives no total", () => {
-    const root = makeCrankProject({ "a.ts": "x", "b.ts": "x", "c.ts": "x" });
-    saveConfig(path.join(root, ".crank"), { ...defaultConfig(), max_files: 1 });
-    const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)));
-    expect(run.status).toBe(0);
-    const ctx: string = JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
-    expect(ctx).toContain("`.crank/anatomy.md` indexes 1 file(s)");
-    expect(ctx).toContain("It is capped at max_files, active files first, then by path:");
-  });
-
-  test("the pointer names indexed languages without symbol support, and wording follows the agent", () => {
-    const root = makeCrankProject({
+      "a.lua": "local a = 1\n",
+      "b.lua": "local b = 2\n",
+      "c.dart": "void main() {}\n",
       "main.c": "int main(void) { return 0; }\n",
-      "util.h": "int f(void);\n",
       "a.ts": "x",
     });
     const ctxFor = (payload: object): string => {
@@ -100,60 +75,42 @@ describe("session-start hook (black-box)", () => {
       expect(run.status).toBe(0);
       return JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
     };
+    const pointer =
+      "- `crank-mem anatomy [<dir>]` lists the project's 5 file(s) with descriptions, token sizes and symbol line ranges (symbols for 2 files are still being parsed) (no symbol ranges for .lua, .dart files); use it before slice-reading a large file.";
     const codex = ctxFor(codexSessionStart(root));
-    expect(codex).toContain("`.crank/anatomy.md` indexes 3 file(s)");
-    expect(codex).toContain("(no symbol ranges for .c, .h files)");
-    // Codex has no Read tool and reads AGENTS.md (ADR 0003).
-    expect(codex).toContain("file (`sed -n 'START,ENDp' file`).");
-    expect(codex).not.toContain("offset/limit");
-    expect(codex).not.toContain("CLAUDE.md");
     const claude = ctxFor(claudeSessionStart(root));
-    expect(claude).toContain("Read with offset/limit, or `sed -n 'START,ENDp' file`");
-    // The code pointer sits between the anatomy pointer and the proof bullet.
-    const pointerEnds: [string, string][] = [
-      [codex, "file (`sed -n 'START,ENDp' file`).\n"],
-      [claude, "file (Read with offset/limit, or `sed -n 'START,ENDp' file`).\n"],
-    ];
-    for (const [ctx, pointerEnd] of pointerEnds) {
-      expect(count(ctx, CODE_BULLET)).toBe(1);
-      const at = ctx.indexOf(CODE_BULLET);
-      expect(ctx.slice(0, at).endsWith(pointerEnd)).toBe(true);
-      expect(ctx.slice(at + CODE_BULLET.length).startsWith("\n- Memory is not proof")).toBe(true);
+    // The code pointer follows the anatomy pointer and precedes the proof bullet, for both agents.
+    for (const ctx of [codex, claude]) {
+      expect(count(ctx, `${pointer}\n${CODE_BULLET}\n- Memory is not proof`)).toBe(1);
+      expect(ctx).not.toContain("offset/limit");
     }
   });
 
-  test("the most committed file stays indexed past max_files across session starts and a scan", () => {
-    const root = makeCrankProject({ "a.ts": "x", "b.ts": "x", "z/hot.ts": "/** Hot path. */\n" });
-    git(root, "init", "-q");
-    gitCommit(root, "one");
-    for (const n of [2, 3]) {
-      fs.appendFileSync(path.join(root, "z/hot.ts"), `export const v${n} = ${n};\n`);
-      gitCommit(root, `hot ${n}`);
-    }
-    saveConfig(path.join(root, ".crank"), { ...defaultConfig(), max_files: 2 });
-    const indexed = (): string[] =>
-      Object.keys(
-        JSON.parse(fs.readFileSync(path.join(root, ".crank/anatomy-index.json"), "utf-8")).files,
-      );
-    for (let i = 0; i < 2; i++) {
-      expect(runHook(HOOK, JSON.stringify(claudeSessionStart(root))).status).toBe(0);
-      expect(indexed()).toContain("z/hot.ts");
-    }
-    const scan = spawnSync("bun", [path.join(REPO_ROOT, "src/cli/main.ts"), "scan"], {
-      cwd: root,
-      encoding: "utf-8",
-      env: childEnv(),
-    });
-    expect(scan.status).toBe(0);
-    expect(indexed()).toContain("z/hot.ts");
-    const anatomy = fs.readFileSync(path.join(root, ".crank/anatomy.md"), "utf-8");
-    expect(anatomy).toContain("## Most active files\n\n- `z/hot.ts` — Hot path.");
+  test("a project with nothing to parse omits the parsing and gap clauses", () => {
+    const root = makeCrankProject({ "README.md": "# Demo\n" });
+    const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)));
+    expect(run.status).toBe(0);
+    const ctx: string = JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
+    expect(ctx).toContain(
+      "- `crank-mem anatomy [<dir>]` lists the project's 1 file(s) with descriptions, token sizes and symbol line ranges; use it before slice-reading a large file.\n",
+    );
+    expect(ctx).not.toContain("still being parsed");
+    expect(ctx).not.toContain("no symbol ranges");
   });
 
-  // Changed in aegis/safety-fixes (see ATTRIBUTION.md): this case used to fall back to the
-  // directory walk, which indexed the git-ignored reports/r.html. Inside a repository whose
-  // listing fails, what is ignored is unknown, so nothing new is indexed and the refusal is logged.
-  test("a .git that git rejects indexes nothing new, rather than git-ignored files, and logs why", () => {
+  test("a code.db that does not open drops the count and both clauses from the pointer", () => {
+    const root = makeCrankProject({ "a.lua": "x", "b.ts": "x" });
+    fs.writeFileSync(path.join(root, ".crank/code.db"), "not a database");
+    const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)));
+    expect(run.status).toBe(0);
+    const ctx: string = JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
+    expect(ctx).toContain(
+      "- `crank-mem anatomy [<dir>]` lists the project's files with descriptions, token sizes and symbol line ranges; use it before slice-reading a large file.\n",
+    );
+    expect(ctx).not.toContain("file(s)");
+  });
+
+  test("a .git that git rejects falls back to the directory walk and logs why", () => {
     const root = makeCrankProject({
       ".gitignore": "reports/\n",
       "reports/r.html": "x",
@@ -163,13 +120,10 @@ describe("session-start hook (black-box)", () => {
     enableDebugConfig(root);
     const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)));
     expect(run.status).toBe(0);
-    const index = JSON.parse(
-      fs.readFileSync(path.join(root, ".crank/anatomy-index.json"), "utf-8"),
-    );
-    expect(Object.keys(index.files)).not.toContain("reports/r.html");
-    expect(Object.keys(index.files)).toEqual([]);
+    const ctx: string = JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
+    expect(ctx).toContain("lists the project's 2 file(s)");
     const events = readDebugLog(root).flatMap((r) => r.events);
-    expect(events.find((e) => e.event === "walk-refused")?.reason).toMatch(/^exit \d+$/);
+    expect(events.find((e) => e.event === "walk-fallback")?.reason).toMatch(/^exit \d+$/);
   });
 
   test("a git repo with no commits skips churn and logs why", () => {
@@ -199,32 +153,6 @@ describe("session-start hook (black-box)", () => {
     const run = runHook(HOOK, "");
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("");
-  });
-
-  test("corrupt index: exit 0 and rebuilds", () => {
-    const root = makeCrankProject({ "a.ts": "const a = 1;" });
-    fs.writeFileSync(path.join(root, ".crank/anatomy-index.json"), "corrupt{{");
-    const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)));
-    expect(run.status).toBe(0);
-    expect(JSON.parse(run.stdout).hookSpecificOutput.additionalContext).toContain(
-      "`.crank/anatomy.md` indexes 1 file(s)",
-    );
-  });
-
-  test("held lock: exit 0, injects from existing index with staleness note", () => {
-    const root = makeCrankProject({ "a.ts": "const a = 1;" });
-    fs.writeFileSync(
-      path.join(root, ".crank/anatomy-index.lock"),
-      JSON.stringify({
-        pid: process.pid,
-        hostname: os.hostname(),
-        acquiredAt: Date.now() + 60_000,
-      }),
-    );
-    const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)));
-    expect(run.status).toBe(0);
-    const ctx = JSON.parse(run.stdout).hookSpecificOutput.additionalContext;
-    expect(ctx).toContain("refresh skipped");
   });
 });
 
@@ -512,7 +440,7 @@ describe("digests running (black-box)", () => {
   test("recent memory lists whole lines, newest first, under its byte cap", () => {
     const { root, home } = memoryProject(true);
     // An open store with no rows: no section, but the bullet.
-    const empty = openMemory(memoryPath(root), "write");
+    const empty = openStoreForWrite(root);
     if (empty.status === "open") empty.memory.close();
     const before = injectIn(root, home);
     expect(before).not.toContain("## Recent memory");
@@ -529,10 +457,9 @@ describe("digests running (black-box)", () => {
       "## Recent memory (open one: `crank-mem get <id>`)\n",
     )!;
     expect(Buffer.byteLength(section, "utf-8")).toBeLessThanOrEqual(1536);
-    const opened = openMemory(memoryPath(root), "read");
-    if (opened.status !== "open") throw new Error(opened.status);
-    const all = opened.memory.recent(60).map(formatLine);
-    opened.memory.close();
+    const read = readStoreSync(root, (memory) => memory.recent(60).map(formatLine));
+    if (read.status !== "open") throw new Error(read.status);
+    const all = read.value;
     const lines = section.split("\n").slice(1);
     expect(lines.length).toBeGreaterThan(0);
     expect(lines).toEqual(all.slice(0, lines.length));
@@ -604,17 +531,21 @@ describe("digests running (black-box)", () => {
     const { root, home } = memoryProject(true);
     plantMemory(root, "newer");
     const ctx = injectIn(root, home);
-    expect(ctx).toContain(`_Note: ${MEMORY_NEWER_NOTE}_`);
+    expect(ctx).toContain(`_Note: ${STORE_TEXT.newer.note}_`);
     for (const absent of ["## Recent memory", "## Next steps", RECALL_BULLET])
       expect(ctx).not.toContain(absent);
   });
 
-  test("a store that is not a database injects without recall", () => {
+  test("a store that is not a database, or whose queries throw after it opens, injects without recall", () => {
     const { root, home } = memoryProject(true);
     plantMemory(root, "unreadable");
-    const ctx = injectIn(root, home);
-    for (const absent of ["## Recent memory", "## Next steps", RECALL_BULLET])
-      expect(ctx).not.toContain(absent);
+    const notADatabase = injectIn(root, home);
+    fs.rmSync(path.join(root, ".crank/memory.db"));
+    plantMemory(root, "broken");
+    const queriesThrow = injectIn(root, home);
+    for (const ctx of [notADatabase, queriesThrow])
+      for (const absent of ["## Recent memory", "## Next steps", RECALL_BULLET])
+        expect(ctx).not.toContain(absent);
   });
 
   test("a session waiting over 2 hours for its digest is noted, for this project only", () => {
@@ -672,7 +603,7 @@ const UPKEEP = [
   "journal.md",
 ];
 const LEAD =
-  "This project keeps a token-annotated file index in `.crank/anatomy.md` and\nproject memory in `.crank/cerebrum.md`.";
+  "This project keeps a code graph in `.crank/code.db` and project memory in `.crank/cerebrum.md`.";
 
 describe("no upkeep prompt in any digest state (black-box)", () => {
   const states: Array<{
@@ -790,5 +721,152 @@ describe("project registry (black-box)", () => {
     const run = runHook(HOOK, JSON.stringify(claudeSessionStart(root)), root, { CRANK_HOME: home });
     expect(run.status).toBe(0);
     expect(JSON.parse(run.stdout).hookSpecificOutput.additionalContext).toContain("crank-mem");
+  });
+});
+
+describe("linked projects (black-box)", () => {
+  test("linked projects are named after the recall pointer", () => {
+    const ws = workspace();
+    seedMemory(ws.H, [], { links: ["storefront", "ghost", "payments-api"] });
+    const ctx = injectIn(ws.H, ws.home);
+    expect(
+      count(
+        ctx,
+        `${RECALL_BULLET}\n- Search also covers linked projects: payments-api, storefront.\n- Memory is not proof`,
+      ),
+    ).toBe(1);
+    // SubagentStart does not gain the line.
+    const sub = runHook(
+      "src/hooks/subagent-start.ts",
+      JSON.stringify(claudeSubagentStart(ws.H, "Explore")),
+      ws.H,
+      { CRANK_HOME: ws.home },
+    );
+    expect(sub.status).toBe(0);
+    const subCtx: string = JSON.parse(sub.stdout).hookSpecificOutput.additionalContext;
+    expect(subCtx).toContain(RECALL_BULLET);
+    expect(subCtx).not.toContain("Search also covers");
+
+    // A renamed project's link stops resolving; once none resolves, the plain recall bullet.
+    const rename = (root: string, name: string) =>
+      saveConfig(path.join(root, ".crank"), { ...defaultConfig(), digest: true, name });
+    rename(ws.storefront, "shop");
+    expect(
+      count(
+        injectIn(ws.H, ws.home),
+        `${RECALL_BULLET}\n- Search also covers linked projects: payments-api.\n- Memory is not proof`,
+      ),
+    ).toBe(1);
+    rename(ws.payments, "pay");
+    const plain = injectIn(ws.H, ws.home);
+    expect(count(plain, `${RECALL_BULLET}\n- Memory is not proof`)).toBe(1);
+    expect(plain).not.toContain("Search also covers");
+  });
+
+  test("a bullet citing a linked project's file reads that project's code.db", () => {
+    const ws = workspace();
+    seedMemory(ws.H, [], { links: ["payments-api"] });
+    injectIn(ws.payments, ws.home);
+    const bullet = "- **Pay**: see `payments-api/src/a.ts` (2020-01-01).";
+    fs.appendFileSync(path.join(ws.H, ".crank/cerebrum.md"), `${bullet}\n`);
+    const linkedIndex = path.join(ws.payments, ".crank/code.db");
+    const before = fs.readFileSync(linkedIndex);
+
+    const ctx = injectIn(ws.H, ws.home);
+    expect(ctx).toContain(
+      `${bullet} [cited file modified after this note; check: payments-api/src/a.ts]`,
+    );
+    expect(ctx).not.toContain("[cited file missing");
+    expect(fs.readFileSync(linkedIndex).equals(before)).toBe(true);
+  });
+});
+
+describe("session-start writes code.db", () => {
+  const sessionStart = (root: string, env: Record<string, string> = {}) =>
+    runHook(HOOK, JSON.stringify(claudeSessionStart(root)), undefined, env);
+  const graphEvents = (root: string) =>
+    readDebugLog(root)
+      .flatMap((r) => r.events as Array<Record<string, unknown>>)
+      .filter((e) => String(e.event).startsWith("graph"));
+  /** A fresh crank home, so a daemon an earlier run started cannot satisfy this run's `ensureDaemon`. */
+  const freshHome = () => {
+    const home = makeCrankHome();
+    return { home, env: { CRANK_HOME: home } };
+  };
+  const startsDaemon = async (home: string): Promise<boolean> => {
+    for (let waited = 0; waited < 5000; waited += 100) {
+      if (typeof readDaemon(home)?.heartbeatMs === "number") return true;
+      await Bun.sleep(100);
+    }
+    return false;
+  };
+
+  test("a code.db held for 3 s costs the hook no more than its budget and one graph line", async () => {
+    const root = makeCrankProject({ "a.ts": "export const a = 1;\n" });
+    enableDebugConfig(root);
+    expect(sessionStart(root).status).toBe(0);
+    const ready = path.join(tempDir("crank-holder-"), "ready");
+    const holder = spawn(
+      process.execPath,
+      [path.join(REPO_ROOT, "tests/fixtures/graph-holder.ts"), root, "3000", ready],
+      { stdio: "ignore" },
+    );
+    try {
+      for (let waited = 0; !fs.existsSync(ready) && waited < 5000; waited += 20)
+        await Bun.sleep(20);
+      expect(fs.existsSync(ready)).toBe(true);
+      const logged = readDebugLog(root).length;
+      const started = Date.now();
+      const run = sessionStart(root);
+      expect(Date.now() - started).toBeLessThan(2500);
+      expect(run.status).toBe(0);
+      expect(JSON.parse(run.stdout).hookSpecificOutput.additionalContext).not.toMatch(
+        /locked|busy|errcode|SQLITE/i,
+      );
+      const events = readDebugLog(root)
+        .slice(logged)
+        .flatMap((r) => r.events as Array<Record<string, unknown>>);
+      expect(events.filter((e) => String(e.event).startsWith("graph"))).toHaveLength(1);
+    } finally {
+      holder.kill("SIGKILL");
+    }
+  });
+
+  test("a code.db at another schema version is left byte-identical", () => {
+    const root = makeCrankProject({ "a.ts": "export const a = 1;\n" });
+    enableDebugConfig(root);
+    const file = path.join(root, ".crank/code.db");
+    const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+    const db = new sqlite.DatabaseSync(file);
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE files (x); PRAGMA user_version = 99");
+    db.close();
+    const before = fs.readFileSync(file);
+    expect(sessionStart(root).status).toBe(0);
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
+    const events = graphEvents(root);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: "graph-skip", status: "rebuild" });
+  });
+
+  test("a pending file starts the daemon with digests off, and a stop state keeps it down", async () => {
+    const root = makeCrankProject({ "a.ts": "export const a = 1;\n" });
+    saveConfig(path.join(root, ".crank"), { ...defaultConfig(), clone_root: REPO_ROOT });
+    const started = freshHome();
+    try {
+      expect(sessionStart(root, started.env).status).toBe(0);
+      expect(await startsDaemon(started.home)).toBe(true);
+    } finally {
+      killDaemon(started.home);
+    }
+
+    // A daemon that starts under a stop state exits without a trace, so a recording clone_root stands in.
+    const fake = fakeCloneRoot();
+    saveConfig(path.join(root, ".crank"), { ...defaultConfig(), clone_root: fake.root });
+    const stopped = freshHome();
+    stopDigests(stopped.home);
+    expect(sessionStart(root, stopped.env).status).toBe(0);
+    await Bun.sleep(1500);
+    expect(fake.starts()).toBe(0);
+    expect(readDaemon(stopped.home)).toBeNull();
   });
 });

@@ -1,201 +1,115 @@
 #!/bin/sh
-# crank-mem installer: one command, per user, no sudo.
-#
-# Added in aegis/safety-fixes (see ATTRIBUTION.md). Read it before you run it:
-#   curl -fsSLO <raw URL of this file> && less install.sh && sh install.sh
-#
-# What it does, in order (nothing outside the two directories below is touched):
-#   1. Preflight, read-only: git, a runtime (bun, or node >= 23.6), writable install dirs.
-#   2. Clones the chosen ref into  $PREFIX/versions/<commit>/  (a fresh directory per commit),
-#      and, with --sha, refuses unless the checked-out commit is exactly that one.
-#   3. Runs `crank-mem setup --core` there (packages from the lockfile; add --with-dashboard /
-#      --with-model for the optional parts). If setup fails, nothing is switched.
-#   4. Switches  $PREFIX/current  to the new version atomically, remembering the old one,
-#      and links  $BIN_DIR/crank-mem -> $PREFIX/current/bin/crank-mem  (once; it never moves).
-#
-# Re-running is safe: the same commit is reused if its install finished, redone if it did not.
-# Upgrade = run it again with a newer --ref; then `crank-mem upgrade` in each project.
-# --rollback switches back to the previous version. --uninstall removes the install (not your
-# projects' wiring: run `crank-mem uninstall` in each project first; ~/.crank is left alone).
-#
-# Projects record the version directory they were set up from, so old versions are kept until
-# you run --prune (which keeps the current and previous ones).
+# crank-mem installer: downloads a release into <crank home>/versions/<version>,
+# checks it against its .sha256, then runs that version's `crank-mem self-install`.
+# Usage: curl -fsSL <release url>/install.sh | sh -s -- [--to vX.Y.Z] [--yes] [--bin-dir <dir>]
+# CRANK_RELEASE_URL overrides the release host, CRANK_HOME the crank home.
+set -u
 
-set -eu
+BASE="${CRANK_RELEASE_URL:-https://github.com/ChrisLiva/crank-mem/releases}"
+BASE="${BASE%/}"
+HOME_DIR="${CRANK_HOME:-$HOME/.crank}"
+TARBALL=crank-mem.tar.gz
+INCOMING=""
 
-# This evaluation copy installs itself by default; upstream would point at ChrisLiva/crank-mem.
-REPO_DEFAULT="https://github.com/eraevous/crank-mem-eval"
-REPO="$REPO_DEFAULT"
-REF="main"
-SHA=""
-YES=0
-ACTION="install"
-SETUP_FLAGS="--core"
-WITH_DASHBOARD=0
-WITH_MODEL=0
-PREFIX="${CRANK_INSTALL_PREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/crank-mem}"
-BIN_DIR="${CRANK_INSTALL_BIN_DIR:-$HOME/.local/bin}"
-
-say() { printf 'crank-mem install: %s\n' "$*"; }
-die() { printf 'crank-mem install: error: %s\n' "$*" >&2; exit 1; }
-
-usage() {
-  cat <<'EOF'
-Usage: sh install.sh [--ref <branch|tag|commit>] [--sha <full commit>] [--repo <url|path>]
-                     [--with-dashboard] [--with-model] [--yes]
-       sh install.sh --rollback | --status | --prune | --uninstall [--yes]
-EOF
+die() {
+  echo "crank-mem: $*" >&2
+  exit 1
 }
 
+cleanup() {
+  if [ -n "$INCOMING" ]; then rm -rf "$INCOMING"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+TAG=""
+YES=""
+BIN_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ref) [ $# -ge 2 ] || die "--ref needs a value"; REF="$2"; shift 2 ;;
-    --sha) [ $# -ge 2 ] || die "--sha needs a value"; SHA="$2"; shift 2 ;;
-    --repo) [ $# -ge 2 ] || die "--repo needs a value"; REPO="$2"; shift 2 ;;
-    --with-dashboard) WITH_DASHBOARD=1; shift ;;
-    --with-model) WITH_MODEL=1; shift ;;
-    --yes|-y) YES=1; shift ;;
-    --rollback) ACTION="rollback"; shift ;;
-    --status) ACTION="status"; shift ;;
-    --prune) ACTION="prune"; shift ;;
-    --uninstall) ACTION="uninstall"; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) usage >&2; die "unknown argument: $1" ;;
+    --to)
+      [ $# -ge 2 ] || die "--to needs a release tag, such as v1.2.3"
+      TAG="$2"
+      shift 2
+      ;;
+    --yes)
+      YES=1
+      shift
+      ;;
+    --bin-dir)
+      [ $# -ge 2 ] || die "--bin-dir needs a directory"
+      BIN_DIR="$2"
+      shift 2
+      ;;
+    -h | --help)
+      echo "Usage: install.sh [--to vX.Y.Z] [--yes] [--bin-dir <dir>]"
+      exit 0
+      ;;
+    *) die "unknown argument $1 (usage: install.sh [--to vX.Y.Z] [--yes] [--bin-dir <dir>])" ;;
   esac
 done
 
-VERSIONS="$PREFIX/versions"
-CURRENT="$PREFIX/current"
-PREVIOUS_FILE="$PREFIX/previous"
-LINK="$BIN_DIR/crank-mem"
-
-# Point symlink $2 at $1 atomically: build it beside, then rename over (GNU mv -T, BSD mv -h).
-swap_link() {
-  tmp="$2.tmp.$$"
-  ln -sfn "$1" "$tmp"
-  mv -fT "$tmp" "$2" 2>/dev/null || mv -fh "$tmp" "$2" 2>/dev/null || {
-    rm -f "$tmp"; die "could not switch $2"
-  }
+# The same runtime test bin/crank-mem runs: bun, else node >= 23.6.
+runtime_ok() {
+  command -v bun >/dev/null 2>&1 && return 0
+  command -v node >/dev/null 2>&1 || return 1
+  NODE_V=$(node -v 2>/dev/null) || return 1
+  MAJOR=$(echo "$NODE_V" | sed 's/^v\([0-9]*\).*/\1/')
+  MINOR=$(echo "$NODE_V" | sed 's/^v[0-9]*\.\([0-9]*\).*/\1/')
+  [ "$MAJOR" -gt 23 ] 2>/dev/null && return 0
+  [ "$MAJOR" -eq 23 ] 2>/dev/null && [ "$MINOR" -ge 6 ] 2>/dev/null
 }
 
-current_target() { [ -L "$CURRENT" ] && readlink "$CURRENT" || true; }
+runtime_ok || die "crank-mem needs bun or node >= 23.6. Install bun with
+  curl -fsSL https://bun.sh/install | bash
+then run this installer again."
+command -v curl >/dev/null 2>&1 || die "the installer needs curl to download the release"
 
-confirm() {
-  [ "$YES" = 1 ] && return 0
-  [ -t 0 ] || die "$1 — re-run with --yes to confirm"
-  printf '%s [y/N] ' "$1"
-  read -r answer
-  case "$answer" in y|Y|yes) return 0 ;; *) die "stopped" ;; esac
-}
+if [ -n "$TAG" ]; then
+  URL="$BASE/download/$TAG"
+else
+  URL="$BASE/latest/download"
+fi
 
-# The bin link is ours when it points at $CURRENT/bin/crank-mem; anything else is left alone.
-link_is_ours() { [ -L "$LINK" ] && [ "$(readlink "$LINK")" = "$CURRENT/bin/crank-mem" ]; }
+# mktemp -d fails when the parent is missing, as it is on a fresh home.
+mkdir -p "$HOME_DIR/versions" || die "could not create $HOME_DIR/versions"
+INCOMING=$(mktemp -d "$HOME_DIR/versions/.incoming-XXXXXX") || die "could not create a download dir in $HOME_DIR/versions"
 
-case "$ACTION" in
-  status)
-    say "prefix:   $PREFIX"
-    say "current:  $(current_target || echo none)"
-    say "previous: $(cat "$PREVIOUS_FILE" 2>/dev/null || echo none)"
-    [ -d "$VERSIONS" ] && for v in "$VERSIONS"/*; do
-      [ -e "$v" ] || continue
-      state="complete"; [ -f "$v/.crank-install-complete" ] || state="unfinished"
-      say "version:  $(basename "$v") ($state)"
-    done
-    if link_is_ours; then say "command:  $LINK"; else say "command:  $LINK is not linked by this installer"; fi
-    exit 0 ;;
+curl -fsSL "$URL/$TARBALL" -o "$INCOMING/$TARBALL" || die "could not download $URL/$TARBALL"
+curl -fsSL "$URL/$TARBALL.sha256" -o "$INCOMING/$TARBALL.sha256" || die "could not download $URL/$TARBALL.sha256"
 
-  rollback)
-    prev="$(cat "$PREVIOUS_FILE" 2>/dev/null || true)"
-    [ -n "$prev" ] && [ -f "$prev/.crank-install-complete" ] || die "no previous version to roll back to"
-    cur="$(current_target)"
-    swap_link "$prev" "$CURRENT"
-    [ -n "$cur" ] && printf '%s\n' "$cur" > "$PREVIOUS_FILE"
-    say "rolled back to $(basename "$prev"); run \`crank-mem upgrade\` in each project to match"
-    exit 0 ;;
+EXPECTED=$(awk 'NR == 1 { print $1 }' "$INCOMING/$TARBALL.sha256")
+if command -v shasum >/dev/null 2>&1; then
+  ACTUAL=$(shasum -a 256 "$INCOMING/$TARBALL" | awk '{ print $1 }')
+elif command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL=$(sha256sum "$INCOMING/$TARBALL" | awk '{ print $1 }')
+else
+  die "the installer needs shasum or sha256sum to check the download"
+fi
+[ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || die "checksum mismatch for $URL/$TARBALL (expected ${EXPECTED:-none}, got $ACTUAL); nothing was installed"
 
-  prune)
-    cur="$(current_target)"; prev="$(cat "$PREVIOUS_FILE" 2>/dev/null || true)"
-    [ -d "$VERSIONS" ] || exit 0
-    for v in "$VERSIONS"/*; do
-      [ -e "$v" ] || continue
-      if [ "$v" = "$cur" ] || [ "$v" = "$prev" ]; then continue; fi
-      confirm "delete $v (projects set up from it will need \`crank-mem upgrade\`)?"
-      rm -rf "$v"; say "deleted $(basename "$v")"
-    done
-    exit 0 ;;
+mkdir "$INCOMING/release" || die "could not create $INCOMING/release"
+tar -xzf "$INCOMING/$TARBALL" -C "$INCOMING/release" || die "could not extract $TARBALL"
 
-  uninstall)
-    [ -d "$PREFIX" ] || [ -L "$LINK" ] || { say "nothing installed"; exit 0; }
-    confirm "remove $PREFIX and the crank-mem command? (run \`crank-mem uninstall\` in each project first; ~/.crank stays)"
-    if link_is_ours; then rm -f "$LINK"; say "removed $LINK"; fi
-    rm -rf "$PREFIX"; say "removed $PREFIX"
-    exit 0 ;;
+VERSION=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$INCOMING/release/package.json" 2>/dev/null | head -n 1)
+case "$VERSION" in
+  "" | .* | *[!0-9A-Za-z.+-]*) die "the release's package.json names no usable version" ;;
 esac
 
-# ── install ──────────────────────────────────────────────────────────────────
-command -v git >/dev/null 2>&1 || die "git is required"
-runtime=""
-if command -v bun >/dev/null 2>&1; then runtime="bun $(bun --version)"
-elif command -v node >/dev/null 2>&1; then
-  v="$(node -v | sed 's/^v//')"; major="${v%%.*}"; rest="${v#*.}"; minor="${rest%%.*}"
-  if [ "$major" -gt 23 ] || { [ "$major" -eq 23 ] && [ "$minor" -ge 6 ]; }; then runtime="node $v"; fi
-fi
-[ -n "$runtime" ] || die "install bun (https://bun.sh) or node >= 23.6 first"
-if [ -e "$LINK" ] && ! link_is_ours; then
-  die "$LINK already exists and was not made by this installer; move it aside first"
-fi
-mkdir -p "$VERSIONS" "$BIN_DIR" || die "cannot create $VERSIONS or $BIN_DIR"
-say "runtime $runtime; installing from $REPO ($REF) into $PREFIX"
-
-# Resolve the ref to a commit without touching any installed version.
-stage="$PREFIX/.staging.$$"
-trap 'rm -rf "$stage"' EXIT INT TERM
-git clone --quiet "$REPO" "$stage" || die "could not clone $REPO"
-git -C "$stage" -c advice.detachedHead=false checkout --quiet "$REF" 2>/dev/null \
-  || git -C "$stage" -c advice.detachedHead=false checkout --quiet "origin/$REF" 2>/dev/null \
-  || die "no ref $REF in $REPO"
-commit="$(git -C "$stage" rev-parse HEAD)"
-if [ -n "$SHA" ] && [ "$commit" != "$SHA" ]; then
-  die "$REF is $commit, not the expected $SHA; nothing installed"
-fi
-target="$VERSIONS/$commit"
-
-if [ -f "$target/.crank-install-complete" ]; then
-  say "commit $commit is already installed; reusing it"
-  rm -rf "$stage"
+DEST="$HOME_DIR/versions/$VERSION"
+if [ -e "$DEST" ]; then
+  echo "crank-mem: $VERSION is already in $DEST; keeping it"
 else
-  # An unfinished earlier attempt at this commit is redone from scratch.
-  rm -rf "$target"
-  mv "$stage" "$target"
+  mv "$INCOMING/release" "$DEST" || die "could not move the release to $DEST"
 fi
-trap - EXIT INT TERM
+rm -rf "$INCOMING"
+INCOMING=""
 
-case "$WITH_DASHBOARD$WITH_MODEL" in
-  00) SETUP_FLAGS="--core" ;;
-  10) SETUP_FLAGS="--skip-model" ;;
-  01) SETUP_FLAGS="--skip-dashboard" ;;
-  11) SETUP_FLAGS="" ;;
-esac
-# CRANK_INSTALL_SETUP replaces the setup command (the installer's tests use it to run offline).
-setup_cmd="${CRANK_INSTALL_SETUP:-$target/bin/crank-mem setup $SETUP_FLAGS}"
-say "running: $setup_cmd"
-if ! (cd "$target" && sh -c "$setup_cmd"); then
-  die "setup failed in $target; the current version was not switched (re-run to retry)"
+set -- self-install
+if [ -n "$YES" ]; then set -- "$@" --yes; fi
+if [ -n "$BIN_DIR" ]; then set -- "$@" --bin-dir "$BIN_DIR"; fi
+# Under `curl | sh` stdin is the script, so questions read the terminal instead.
+if (exec </dev/tty) 2>/dev/null; then
+  exec "$DEST/bin/crank-mem" "$@" </dev/tty
 fi
-: > "$target/.crank-install-complete"
-
-cur="$(current_target)"
-if [ "$cur" != "$target" ]; then
-  [ -n "$cur" ] && printf '%s\n' "$cur" > "$PREVIOUS_FILE"
-  swap_link "$target" "$CURRENT"
-fi
-link_is_ours || swap_link "$CURRENT/bin/crank-mem" "$LINK"
-
-say "installed $(git -C "$target" log -1 --format='%h %s' 2>/dev/null || echo "$commit")"
-case ":$PATH:" in *":$BIN_DIR:"*) ;; *) say "add $BIN_DIR to your PATH to run crank-mem" ;; esac
-if [ -n "$cur" ] && [ "$cur" != "$target" ]; then
-  say "upgraded from $(basename "$cur"); run \`crank-mem upgrade\` in each project (or sh install.sh --rollback)"
-else
-  say "next: cd <your project> && crank-mem init --plan, then crank-mem init"
-fi
-say "check anything any time with: crank-mem doctor"
+exec "$DEST/bin/crank-mem" "$@"

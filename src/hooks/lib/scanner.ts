@@ -1,57 +1,46 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { describeFile, isGenerated } from "./describe.ts";
+import { describeContent, isGenerated } from "./describe.ts";
 import { estimateTokens } from "./tokens.ts";
-import { extractSymbols, symbolsSupported, SYMBOL_MIN_TOKENS } from "./symbols.ts";
 import { isExcluded, type CrankConfig } from "./config.ts";
-import { emptyIndex, type AnatomyIndex, type FileEntry } from "./store.ts";
-import { BINARY_SNIFF_BYTES, isIndexableName, TEST_PATH, toPosix } from "./indexable.ts";
-import { gitListing, keepPin, updateActivity } from "./activity.ts";
-import { admittedPath, readAdmitted, realRoot } from "./contained.ts";
-import { fileLinks } from "./imports.ts";
+import { BINARY_SNIFF_BYTES, isIndexableName, SOURCE_EXTENSIONS, toPosix } from "./indexable.ts";
+import { gitListing } from "./activity.ts";
+import { ownedBy } from "./owner.ts";
+import { readAdmitted } from "./contained.ts";
 
-// Project walk + full scan + incremental refresh. Reads the filesystem and,
-// in a git repo, `git ls-files`; locking and persistence are the caller's job.
+// Project walk and per-file facts. Reads the filesystem and, in a git repo, `git ls-files`;
+// persistence is the caller's job.
+
+/** What `code.db`'s `files` table holds for one file. */
+export interface FileFacts {
+  size: number;
+  mtimeMs: number;
+  tokens: number;
+  description: string;
+  generated: boolean;
+}
 
 /**
- * The one gate for turning a path into a FileEntry: name checks, one stat,
- * size gate, read, NUL sniff, then analyze. Null on any rejection or I/O failure.
+ * The one gate for a path's facts: name checks, the containment gate's stat and read, NUL sniff, then the
+ * facts `code.db` keeps. Null on any rejection or I/O failure.
  */
-export function indexFile(
-  rootDir: string,
-  relPath: string,
-  config: CrankConfig,
-  root: string | null = realRoot(rootDir),
-): FileEntry | null {
+export function fileFacts(rootDir: string, relPath: string, config: CrankConfig): FileFacts | null {
   if (!isIndexableName(relPath, config)) return null;
-  // The containment gate (contained.ts) replaces a bare stat + read, which followed symlinks
-  // out of the project: post-write reaches here for any lexically in-project path.
-  const read = readAdmitted(rootDir, relPath, config.max_file_size_bytes, root);
+  const absPath = path.join(rootDir, relPath);
+  // Real-path containment and the sensitive check on both names (contained.ts).
+  const read = readAdmitted(rootDir, relPath, config.max_file_size_bytes);
   if (read === null) return null;
   const { buf, stat } = read;
-  // Describe the bytes the gate admitted, not whatever the requested path points at now.
-  const realPath = read.real;
-  // Names (extension, token estimate) keep using the indexed path, as before the gate.
-  const absPath = path.join(rootDir, relPath);
   if (buf.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return null;
   const content = buf.toString("utf-8");
-  const ext = path.extname(absPath).toLowerCase();
-  const tokens = estimateTokens(content, absPath);
-  const symbols =
-    tokens >= SYMBOL_MIN_TOKENS &&
-    symbolsSupported(ext) &&
-    !TEST_PATH.test(relPath) &&
-    !isGenerated(content)
-      ? extractSymbols(content, ext)
-      : undefined;
-  const entry: FileEntry = {
-    description: describeFile(realPath),
-    tokens,
+  return {
     size: stat.size,
     mtimeMs: stat.mtimeMs,
+    tokens: estimateTokens(content, absPath),
+    // From the admitted bytes: reopening `read.real` would be a second, unchecked open.
+    description: describeContent(read.real, buf),
+    generated: isGenerated(content),
   };
-  if (symbols && symbols.length > 0) entry.symbols = symbols;
-  return { ...entry, ...fileLinks(rootDir, relPath, content, config) };
 }
 
 // Ranked last, never excluded: vendored code and asset trees. Config excludes
@@ -68,125 +57,51 @@ const DEMOTED_DIRS = new Set([
   "public",
 ]);
 
-export const SOURCE_EXTENSIONS = new Set([
-  ".ts",
-  ".tsx",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".py",
-  ".go",
-  ".rs",
-  ".java",
-  ".kt",
-  ".scala",
-  ".swift",
-  ".c",
-  ".cc",
-  ".cpp",
-  ".cxx",
-  ".h",
-  ".hh",
-  ".hpp",
-  ".m",
-  ".mm",
-  ".cs",
-  ".rb",
-  ".php",
-  ".lua",
-  ".dart",
-  ".zig",
-  ".sh",
-  ".sql",
-  ".css",
-  ".scss",
-  ".vue",
-  ".svelte",
-]);
-
 /** 0 first-party code, 1 other first-party, 2 and 3 the same under a demoted dir. */
-function rank(relPath: string): number {
+export function rank(relPath: string): number {
   const dirs = relPath.split("/").slice(0, -1);
   const demoted = dirs.some((d) => DEMOTED_DIRS.has(d)) ? 2 : 0;
   return demoted + (SOURCE_EXTENSIONS.has(path.extname(relPath).toLowerCase()) ? 0 : 1);
 }
 
-export interface Walk {
-  /** Indexable posix relpaths, at most config.max_files. */
-  files: string[];
-  /** True when at least one more indexable file lay past the cap. */
-  truncated: boolean;
-  /** Indexable-named candidates before the cap; null when the walk stopped uncounted. */
-  candidateCount: number | null;
-  /** Set when the project is inside a git repository but its listing failed (fail closed). */
-  failed?: boolean;
-}
-
-// lstat, as the tree walk's Dirent does: symlinks, submodules and
-// deleted-but-tracked paths are not files to index. An oversized file would
-// take a max_files slot that indexFile then leaves empty.
-function isWalkableFile(
-  rootDir: string,
-  rel: string,
-  config: CrankConfig,
-  root: string | null = realRoot(rootDir),
-): boolean {
-  // Was lstat, which rejects a symlinked final component but follows a symlinked ancestor
-  // directory. The containment gate rejects both when they lead outside the project.
-  return admittedPath(rootDir, rel, config.max_file_size_bytes, root) !== null;
+// lstat, as the tree walk's Dirent does: symlinks, submodules and deleted-but-tracked paths are
+// not files to index.
+function isWalkableFile(rootDir: string, rel: string, config: CrankConfig): boolean {
+  try {
+    const stat = fs.lstatSync(path.join(rootDir, rel));
+    return stat.isFile() && stat.size <= config.max_file_size_bytes;
+  } catch {
+    return false;
+  }
 }
 
 /**
- * List indexable files: `seeds` first, then in a git repo git's listing ranked
- * first-party code first, elsewhere a sorted directory walk. Both stop at
- * config.max_files and report whether they had to. In a git repo a seed must
- * be in git's listing, so writes that post-write indexes under a gitignored
- * path drop out again at the next refresh.
+ * Every indexable file, no cap: in a git repo git's listing ranked first-party code first,
+ * elsewhere a sorted directory walk. Only paths `rootDir` owns count: the walk skips another
+ * project's or repo's files and never enters their directories.
  */
-export function walkProject(rootDir: string, config: CrankConfig, seeds: string[] = []): Walk {
+export function walkProject(rootDir: string, config: CrankConfig): string[] {
+  const ownedPath = ownedBy(rootDir);
+  const owned = (rel: string): boolean => ownedPath(path.join(rootDir, rel));
   const listed = gitListing(rootDir);
-  // Inside a repository whose listing failed, what is git-ignored is unknown: walking the tree
-  // would index ignored files. Report the failure and let the caller keep its current index.
-  if (listed === "failed")
-    return { files: [], truncated: false, candidateCount: null, failed: true };
-  return listed ? walkListing(rootDir, listed, config, seeds) : walkTree(rootDir, config, seeds);
+  return listed
+    ? walkListing(rootDir, listed.filter(owned), config)
+    : walkTree(rootDir, config, owned);
 }
 
-function walkListing(
-  rootDir: string,
-  listed: string[],
-  config: CrankConfig,
-  seeds: string[],
-): Walk {
-  const candidates = listed.filter((rel) => isIndexableName(rel, config));
-  const candidateSet = new Set(candidates);
-  const first = seeds.filter((rel) => candidateSet.has(rel));
-  const firstSet = new Set(first);
-  const ranked = candidates
-    .filter((rel) => !firstSet.has(rel))
+function walkListing(rootDir: string, listed: string[], config: CrankConfig): string[] {
+  return listed
+    .filter((rel) => isIndexableName(rel, config))
     .map((rel) => ({ rel, rank: rank(rel) }))
     .sort((a, b) => a.rank - b.rank || (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
-    .map(({ rel }) => rel);
-  const files: string[] = [];
-  for (const rel of [...first, ...ranked]) {
-    if (!isWalkableFile(rootDir, rel, config)) continue;
-    if (files.length === config.max_files)
-      return { files, truncated: true, candidateCount: candidates.length };
-    files.push(rel);
-  }
-  return { files, truncated: false, candidateCount: candidates.length };
+    .map(({ rel }) => rel)
+    .filter((rel) => isWalkableFile(rootDir, rel, config));
 }
 
-function walkTree(rootDir: string, config: CrankConfig, seeds: string[]): Walk {
-  // Collects one past the cap, the cheapest proof that the cap cut something.
-  const limit = config.max_files + 1;
-  const out = seeds
-    .filter((rel) => isIndexableName(rel, config) && isWalkableFile(rootDir, rel, config))
-    .slice(0, limit);
-  const seeded = new Set(out);
+function walkTree(rootDir: string, config: CrankConfig, owned: (rel: string) => boolean): string[] {
+  const out: string[] = [];
+  const enters = (rel: string): boolean => !isExcluded(rel, config.excludes) && owned(rel);
   const walk = (dir: string): void => {
-    if (out.length >= limit) return;
     let items: fs.Dirent[];
     try {
       items = fs.readdirSync(dir, { withFileTypes: true });
@@ -195,131 +110,15 @@ function walkTree(rootDir: string, config: CrankConfig, seeds: string[]): Walk {
     }
     items.sort((a, b) => a.name.localeCompare(b.name));
     for (const item of items) {
-      if (out.length >= limit) return;
       const full = path.join(dir, item.name);
       const rel = toPosix(path.relative(rootDir, full));
       if (item.isDirectory()) {
-        if (!isExcluded(rel, config.excludes)) walk(full);
-      } else if (item.isFile()) {
-        if (!seeded.has(rel) && isIndexableName(rel, config)) out.push(rel);
+        if (enters(rel)) walk(full);
+      } else if (item.isFile() && isIndexableName(rel, config)) {
+        out.push(rel);
       }
     }
   };
   walk(rootDir);
-  if (out.length < limit) return { files: out, truncated: false, candidateCount: out.length };
-  return { files: out.slice(0, config.max_files), truncated: true, candidateCount: null };
-}
-
-function recordWalk(index: AnatomyIndex, walk: Walk): void {
-  if (walk.truncated) index.meta.truncated = true;
-  else delete index.meta.truncated;
-  if (walk.candidateCount !== null) index.meta.candidateCount = walk.candidateCount;
-  else delete index.meta.candidateCount;
-}
-
-/** Full scan: fresh index from a walk, keeping `previous`'s pins and churn cache. */
-export function fullScan(
-  rootDir: string,
-  config: CrankConfig,
-  previous: AnatomyIndex = emptyIndex(),
-): AnatomyIndex {
-  const seeds = updateActivity(rootDir, config, previous);
-  const walk = walkProject(rootDir, config, seeds);
-  // A failed listing keeps the previous index (empty on a first scan) rather than an unfiltered walk.
-  if (walk.failed) return previous;
-  const index = emptyIndex();
-  for (const rel of walk.files) {
-    const entry = indexFile(rootDir, rel, config);
-    if (entry) index.files[rel] = keepPin(entry, previous.files[rel]);
-  }
-  if (previous.meta.churn) index.meta.churn = previous.meta.churn;
-  index.meta.lastScanned = new Date().toISOString();
-  index.meta.fileCount = Object.keys(index.files).length;
-  recordWalk(index, walk);
-  return index;
-}
-
-export interface RefreshResult {
-  index: AnatomyIndex;
-  changed: number;
-  added: number;
-  removed: number;
-  /** True if the time budget expired before all diffs were processed. */
-  partial: boolean;
-}
-
-/**
- * Incremental refresh: diff the walk against the index by size+mtime.
- * Re-extracts changed files, adds new, drops deleted. Time-boxed; on budget
- * exhaustion returns partial=true with whatever converged.
- */
-export function refreshIndex(
-  rootDir: string,
-  config: CrankConfig,
-  index: AnatomyIndex,
-  budgetMs: number,
-): RefreshResult {
-  const deadline = Date.now() + budgetMs;
-  const walk = walkProject(rootDir, config, updateActivity(rootDir, config, index));
-  // A failed listing must not delete every entry, nor fall back to an unfiltered walk: keep the
-  // index as it is and report the refresh as partial, which the injection already surfaces.
-  if (walk.failed) {
-    index.meta.partial = true;
-    return { index, changed: 0, added: 0, removed: 0, partial: true };
-  }
-  const walked = walk.files;
-  const walkedSet = new Set(walked);
-  let changed = 0,
-    added = 0,
-    removed = 0,
-    partial = false;
-
-  // Deletions are cheap — always process them all.
-  for (const rel of Object.keys(index.files)) {
-    if (!walkedSet.has(rel)) {
-      delete index.files[rel];
-      removed++;
-    }
-  }
-
-  for (const rel of walked) {
-    if (Date.now() >= deadline) {
-      partial = true;
-      break;
-    }
-    const existing = index.files[rel];
-    const abs = path.join(rootDir, rel);
-    if (existing) {
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(abs);
-      } catch {
-        continue;
-      }
-      if (stat.size === existing.size && stat.mtimeMs === existing.mtimeMs) continue;
-      const entry = indexFile(rootDir, rel, config);
-      if (entry) {
-        index.files[rel] = keepPin(entry, existing);
-        changed++;
-      } else {
-        // No longer indexable (grew past the size cap, became unreadable) —
-        // drop the stale entry rather than carry it forever.
-        delete index.files[rel];
-        removed++;
-      }
-    } else {
-      const entry = indexFile(rootDir, rel, config);
-      if (entry) {
-        index.files[rel] = entry;
-        added++;
-      }
-    }
-  }
-
-  index.meta.lastScanned = new Date().toISOString();
-  index.meta.fileCount = Object.keys(index.files).length;
-  if (partial) index.meta.partial = true;
-  else delete index.meta.partial;
-  recordWalk(index, walk);
-  return { index, changed, added, removed, partial };
+  return out;
 }

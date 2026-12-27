@@ -1,8 +1,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CRANK_DIR, errorMessage, isSensitiveFile } from "./config.ts";
-import { flushDebug } from "./debug.ts";
-import { agentFor } from "./payload-adapters.ts";
+import {
+  CRANK_DIR,
+  errorMessage,
+  isSensitiveFile,
+  loadConfig,
+  type CrankConfig,
+} from "./config.ts";
+import { enableDebug, flushDebug } from "./debug.ts";
+import { toPosix } from "./indexable.ts";
+import { ownerOf, type Owner } from "./owner.ts";
 
 // Hook I/O helpers. Hooks are advisory-only: they must never fail the tool
 // call, so payload parsing degrades to null and callers exit 0.
@@ -32,23 +39,43 @@ export function parsePayload(raw: string): HookPayload | null {
   }
 }
 
-/** True when Codex sent the payload (ADR 0016: the Codex payload adapter decides). */
+/**
+ * Codex tool payloads carry a turn_id, but its SessionStart does not (ADR 0007),
+ * so also match the Codex transcript name, `rollout-<ts>-<uuid>.jsonl` (ADR 0006).
+ * Claude carries neither.
+ */
 export function isCodexPayload(payload: HookPayload): boolean {
-  return agentFor(payload).name === "codex";
+  if (typeof payload.turn_id === "string") return true;
+  return (
+    typeof payload.transcript_path === "string" &&
+    path.basename(payload.transcript_path).startsWith("rollout-")
+  );
 }
 
 /**
- * Locate the project root, the dir holding `.crank/config.json`, by walking up from
- * `cwd`. Returns null when crank-mem isn't installed here.
+ * The installed project `cwd` belongs to by the ownership walk (`owner.ts`): its own root, or
+ * a linked worktree's main checkout. Null when the walk reaches a repo that is not installed, or none.
  */
 export function findProjectRoot(cwd: string): string | null {
-  let dir = path.resolve(cwd);
-  while (true) {
-    if (fs.existsSync(path.join(dir, CRANK_DIR, "config.json"))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
+  const owner = ownerOf(path.resolve(cwd));
+  return owner.kind === "unowned" ? null : owner.root;
+}
+
+/**
+ * The project a hook payload belongs to: its cwd (the payload's, else the process's),
+ * root, `.crank/` dir and config, with debug logging enabled per that config.
+ * Null when no root holds crank-mem.
+ */
+export function projectContext(
+  payload: HookPayload,
+): { cwd: string; root: string; crankDir: string; config: CrankConfig } | null {
+  const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
+  const root = findProjectRoot(cwd);
+  if (!root) return null;
+  const crankDir = path.join(root, CRANK_DIR);
+  const config = loadConfig(crankDir);
+  enableDebug(crankDir, config.debug);
+  return { cwd, root, crankDir, config };
 }
 
 /** `p` (absolute, or relative to `cwd`) as a `/`-separated path under `root`; null for the root itself or outside it. */
@@ -59,14 +86,27 @@ export function repoRelative(root: string, cwd: string, p: string): string | nul
   return r.split(path.sep).join("/");
 }
 
-/** The paths memory may record: repo-relative, never sensitive, deduped in input order. */
-export function memoryPaths(root: string, cwd: string, paths: string[]): string[] {
-  const kept = new Set<string>();
+/** The paths `ownedPath` gives each owning root, roots and paths in first-cited order, each path once. */
+export function ownedPaths(cwd: string, paths: string[]): Map<string, string[]> {
+  const byRoot = new Map<string, string[]>();
   for (const p of paths) {
-    const r = repoRelative(root, cwd, p);
-    if (r !== null && !isSensitiveFile(path.posix.basename(r))) kept.add(r);
+    const owned = ownedPath(ownerOf(path.resolve(cwd, p)));
+    if (owned === null) continue;
+    const rels = byRoot.get(owned.root);
+    if (rels === undefined) byRoot.set(owned.root, [owned.rel]);
+    else if (!rels.includes(owned.rel)) rels.push(owned.rel);
   }
-  return [...kept];
+  return byRoot;
+}
+
+/**
+ * Where memory may record a path `owner` owns: the owning project's root (a worktree's main checkout) and the
+ * `/`-separated path under it; null for an unowned path, the root itself or a sensitive basename.
+ */
+export function ownedPath(owner: Owner): { root: string; rel: string } | null {
+  if (owner.kind === "unowned" || !owner.rel) return null;
+  const rel = toPosix(owner.rel);
+  return isSensitiveFile(path.posix.basename(rel)) ? null : { root: owner.root, rel };
 }
 
 /** Whether `rel` under `root` is a regular file now, following symlinks; false on any error. */

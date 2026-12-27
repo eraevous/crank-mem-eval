@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { memoryPaths } from "../src/hooks/lib/hook-io.ts";
 import {
+  buildGraph,
   git,
   gitCommit,
   initedCopy,
@@ -13,21 +13,9 @@ import {
   tempDir,
   ZONES,
 } from "./helpers.ts";
-import {
-  MEMORY_NEWER_NOTE,
-  MEMORY_UNREADABLE_NOTE,
-  NO_MEMORY_NOTE,
-} from "../src/hooks/lib/memory.ts";
+import { deleteCodeDb } from "../src/hooks/lib/code-db.ts";
+import { STORE_TEXT } from "../src/hooks/lib/wire.ts";
 import { COMMANDS as CLI_COMMANDS } from "../src/cli/commands.ts";
-
-describe("memoryPaths", () => {
-  test("keeps repo-relative, non-sensitive paths inside the root, deduped in input order", () => {
-    expect(
-      memoryPaths("/r", "/r/src", ["a.ts", "/r/src/a.ts", "/elsewhere/x.ts", ".env", "/r"]),
-    ).toEqual(["src/a.ts"]);
-    expect(memoryPaths("/r", "/r", [])).toEqual([]);
-  });
-});
 
 describe("search", () => {
   test("each hit is dated in the local zone", () => {
@@ -65,6 +53,7 @@ describe("graph search", () => {
       "src/a.ts": 'import { b } from "./b";\nexport const a = b;\n',
       "src/b.ts": "export const b = 1;\n",
     });
+    buildGraph(root);
     const [o1] = seedMemory(root, [
       { title: "Lock budget raised", narrative: "budget", filesModified: ["src/b.ts"] },
     ]) as [number];
@@ -80,10 +69,38 @@ describe("graph search", () => {
     const ids = (stdout: string) => [...stdout.matchAll(/^#(\d+) /gm)].map((m) => Number(m[1]));
     expect(ids(runCli(root, ["search", "src/a.ts"]).stdout)).toEqual([o2, o1]);
 
-    fs.writeFileSync(path.join(root, ".crank", "anatomy-index.json"), "{not json");
+    fs.writeFileSync(path.join(root, ".crank", "code.db"), "not a database");
     const corrupt = runCli(root, ["search", "src/a.ts"]);
     expect(corrupt.status).toBe(0);
     expect(ids(corrupt.stdout)).toEqual([o2]);
+
+    deleteCodeDb(root);
+    const absent = runCli(root, ["search", "src/a.ts"]);
+    expect(absent.status).toBe(0);
+    expect(ids(absent.stdout)).toEqual([o2]);
+  });
+});
+
+describe("graph search over call edges", () => {
+  test("a symbol or a file path reaches observations linked only to a file that calls it", () => {
+    const root = initedCopy({
+      "src/Store.java": "class Store {\n  void save() {}\n}\n",
+      "src/Caller.java": "class Caller {\n  void run(Store s) { s.save(); }\n}\n",
+      "src/Other.java": "class Other {\n  void idle() {}\n}\n",
+    });
+    buildGraph(root);
+    const [caller, other] = seedMemory(root, [
+      {
+        title: "Retry added around the writer",
+        narrative: "retry",
+        filesModified: ["src/Caller.java"],
+      },
+      { title: "Unrelated cleanup", narrative: "tidy", filesModified: ["src/Other.java"] },
+    ]) as [number, number];
+    const ids = (stdout: string) => [...stdout.matchAll(/^#(\d+) /gm)].map((m) => Number(m[1]));
+    expect(ids(runCli(root, ["search", "Store.save"]).stdout)).toEqual([caller]);
+    expect(ids(runCli(root, ["search", "src/Store.java"]).stdout)).toEqual([caller]);
+    expect(ids(runCli(root, ["search", "src/Other.java"]).stdout)).toEqual([other]);
   });
 });
 
@@ -203,7 +220,7 @@ describe("stale rows", () => {
       stderr: `${CLI_COMMANDS.search.usage}\n`,
     });
     expect(runCli(root, ["search", "--help"], { TZ }).stdout.split("\n")[0]).toBe(
-      "Usage: crank-mem search <query> [--limit n] [--type t] [--since YYYY-MM-DD] [--file path] [--stale]",
+      "Usage: crank-mem search <query> [--limit n] [--type t] [--since YYYY-MM-DD] [--file path] [--project name] [--stale]",
     );
   });
 
@@ -257,19 +274,23 @@ describe("store states", () => {
   test("no store: search prints the note on stdout and exits 0; timeline and get print it on stderr and exit 1", () => {
     const root = initedCopy();
     const searched = runCli(root, COMMANDS[0]!);
-    expect(searched).toMatchObject({ status: 0, stdout: `${NO_MEMORY_NOTE}\n`, stderr: "" });
+    expect(searched).toMatchObject({
+      status: 0,
+      stdout: `${STORE_TEXT.missing.note}\n`,
+      stderr: "",
+    });
     for (const args of COMMANDS.slice(1)) {
       expect(runCli(root, args), args[0]).toMatchObject({
         status: 1,
         stdout: "",
-        stderr: `${NO_MEMORY_NOTE}\n`,
+        stderr: `${STORE_TEXT.missing.note}\n`,
       });
     }
   });
 
   for (const [state, note] of [
-    ["newer", MEMORY_NEWER_NOTE],
-    ["unreadable", MEMORY_UNREADABLE_NOTE],
+    ["newer", STORE_TEXT.newer.note],
+    ["unreadable", STORE_TEXT.unreadable.note],
   ] as const) {
     test(`a ${state} store: every command prints its note on stderr and exits 1`, () => {
       const root = initedCopy();
@@ -389,6 +410,34 @@ describe("get", () => {
       expect(run.stderr).toContain("Usage: crank-mem get <id...>");
     }
   });
+
+  test("an unknown project name exits 1", () => {
+    const root = initedCopy();
+    seedMemory(root, [{}]);
+    for (const command of ["get", "timeline"]) {
+      expect(runCli(root, [command, "nowhere#1"]), command).toMatchObject({
+        status: 1,
+        stdout: "",
+        stderr: "crank-mem: no project nowhere.\n",
+      });
+    }
+    const run = runCli(root, ["get", "#x"]);
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("Usage: crank-mem get <id...>");
+  });
+
+  test("ids may carry a # prefix", () => {
+    const root = initedCopy();
+    const [id] = seedMemory(root, [{}]);
+    for (const command of ["get", "timeline"]) {
+      const bare = runCli(root, [command, String(id)]);
+      expect(bare.status, command).toBe(0);
+      expect(runCli(root, [command, `#${id}`]), command).toMatchObject({
+        status: 0,
+        stdout: bare.stdout,
+      });
+    }
+  });
 });
 
 describe("where the commands run", () => {
@@ -421,13 +470,7 @@ describe("where the commands run", () => {
 
   test("outside any project each command prints the init hint and exits 1", () => {
     const bare = fs.mkdtempSync(path.join(os.tmpdir(), "crank-recall-bare-"));
-    for (const args of [
-      ...COMMANDS,
-      ["outline", "a.ts"],
-      ["unfold", "a.ts", "f"],
-      ["digest", "on"],
-      ["digest", "off"],
-    ]) {
+    for (const args of [...COMMANDS, ["digest", "on"], ["digest", "off"]]) {
       const run = runCli(bare, args);
       expect(run.status, args[0]).toBe(1);
       expect(run.stderr).toContain("not initialized here");

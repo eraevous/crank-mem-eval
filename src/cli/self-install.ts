@@ -1,8 +1,7 @@
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CONFIG_FILE, CRANK_DIR, errorMessage, loadConfig } from "../hooks/lib/config.ts";
-import { registeredRoots } from "../hooks/lib/registry.ts";
+import { CRANK_DIR, errorMessage, loadConfig } from "../hooks/lib/config.ts";
+import { installedRoots } from "../hooks/lib/registry.ts";
 import { crankHome } from "../hooks/lib/user-state.ts";
 import { parseArgs, positive, stringFlag } from "./args.ts";
 import { COMMANDS } from "./commands.ts";
@@ -10,6 +9,7 @@ import { choose } from "./prompt.ts";
 import { addPathBlock, rcTarget } from "./shell-rc.ts";
 import { ensureModel } from "./setup.ts";
 import { DEFAULT_BIN_DIR, linkBin, locked, makeCurrent, prepareVersion } from "./tool-install.ts";
+import { recheckIfBehind } from "./updates.ts";
 import { repairAll } from "./upgrade.ts";
 import { CURRENT_LINK, REPO_ROOT, versionAt } from "./version.ts";
 
@@ -46,12 +46,9 @@ async function offerPath(binDir: string, yes: boolean): Promise<void> {
 /** Registered projects whose config records a tool root other than the stable `current` link. */
 function projectsOffCurrent(): string[] {
   const current = path.join(crankHome(), CURRENT_LINK);
-  return registeredRoots().filter((root) => {
-    const crankDir = path.join(root, CRANK_DIR);
-    return (
-      fs.existsSync(path.join(crankDir, CONFIG_FILE)) && loadConfig(crankDir).clone_root !== current
-    );
-  });
+  return installedRoots().filter(
+    (root) => loadConfig(path.join(root, CRANK_DIR)).clone_root !== current,
+  );
 }
 
 /** Offers to repoint projects at `current`; an accepted offer repairs every registered project. */
@@ -85,6 +82,7 @@ async function install(opts: Options): Promise<number> {
     return 1;
   }
   if (!makeCurrent(version)) return 1;
+  await recheckIfBehind(version);
 
   let linked;
   try {

@@ -13,6 +13,7 @@ import {
   realModelsDir,
   runCli,
   startModelServer,
+  stopDigests,
 } from "./helpers.ts";
 
 const MODEL_FILE = "Xenova/all-MiniLM-L6-v2/onnx/model_quantized.onnx";
@@ -189,54 +190,6 @@ describe("setup", () => {
   }
 });
 
-// ── Setup profiles (aegis/safety-fixes; see ATTRIBUTION.md) ─────────────────────────────────
-describe("setup --core", () => {
-  test("installs packages only, records the profile, and upgrade then leaves the dashboard unbuilt", () => {
-    const home = makeCrankHome();
-    const dash = emptyDashboard();
-    const bun = fakeTool("bun", 0);
-    const env = {
-      CRANK_HOME: home,
-      CRANK_DASHBOARD_DIR: dash.dir,
-      PATH: `${bun.dir}:${process.env.PATH}`,
-    };
-    const run = runCli(os.tmpdir(), ["setup", "--core"], env);
-    expect(run.status).toBe(0);
-    expect(bun.calls()).toEqual([{ argv: "install --frozen-lockfile", cwd: ROOT_REAL }]);
-    expect(run.stdout).toContain("skipped the dashboard");
-    expect(run.stdout).toContain("skipped the search model");
-    expect(JSON.parse(fs.readFileSync(path.join(home, "setup.json"), "utf-8"))).toEqual({
-      dashboard: false,
-      model: false,
-    });
-    expect(dash.stamp()).toBeNull();
-
-    const root = initedCopy();
-    const up = runCli(root, ["upgrade"], env);
-    expect(up.status).toBe(0);
-    expect(bun.calls().filter((c) => c.cwd === dash.real)).toEqual([]);
-    expect(dash.stamp()).toBeNull();
-  });
-
-  test("--skip-model builds the dashboard and skips only the model", () => {
-    const home = makeCrankHome();
-    const dash = emptyDashboard();
-    const bun = fakeTool("bun", 0);
-    const run = runCli(os.tmpdir(), ["setup", "--skip-model"], {
-      CRANK_HOME: home,
-      CRANK_DASHBOARD_DIR: dash.dir,
-      PATH: `${bun.dir}:${process.env.PATH}`,
-    });
-    expect(run.status).toBe(0);
-    expect(bun.calls().some((c) => c.cwd === dash.real)).toBe(true);
-    expect(run.stdout).toContain("skipped the search model");
-    expect(JSON.parse(fs.readFileSync(path.join(home, "setup.json"), "utf-8"))).toEqual({
-      dashboard: true,
-      model: false,
-    });
-  });
-});
-
 describe("upgrade installs packages", () => {
   test("at the current version with a current dashboard it runs only the root install", () => {
     const root = initedCopy();
@@ -322,6 +275,8 @@ describe("upgrade --all", () => {
   /** A crank home with two projects inited from it, each stamped as vendored at 0.0.1. */
   function twoProjects(): { home: string; a: string; b: string } {
     const home = makeCrankHome();
+    // init starts a parsing daemon in this home; it would rewrite code.db under the tests.
+    stopDigests(home);
     const [a, b] = ["a", "b"].map((name) => {
       const root = fs.realpathSync(tempDir(`crank-all-${name}-`));
       fs.writeFileSync(path.join(root, "a.ts"), "export const a = 1;\n");
@@ -374,12 +329,12 @@ describe("upgrade --all", () => {
     expect(run.status).toBe(0);
   });
 
-  test("a project whose anatomy lock is held is reported busy and left unchanged", () => {
+  test("a project whose repair lock is held is reported busy and left unchanged", () => {
     const { home, b } = twoProjects();
     const config = path.join(b, ".crank/config.json");
     const before = fs.readFileSync(config);
     fs.writeFileSync(
-      path.join(b, ".crank/anatomy-index.lock"),
+      path.join(b, ".crank/repair.lock"),
       JSON.stringify({ pid: process.pid, hostname: os.hostname(), acquiredAt: Date.now() }),
     );
     const run = upgradeAll(home, fakeTool("bun", 0));
@@ -397,41 +352,34 @@ describe("upgrade --all", () => {
     expect(run.status).toBe(1);
   });
 
-  // crank-mem-eval (Codex review on PR #8): a throw in one project's repair is that project's failure.
+  test("a project whose scan throws does not stop the next one", () => {
+    const { home, a, b } = twoProjects();
+    const storeIn = (root: string) => path.join(root, ".crank/code.db");
+    for (const root of [a, b])
+      for (const name of ["code.db", "code.db-wal", "code.db-shm"])
+        fs.rmSync(path.join(root, ".crank", name), { force: true });
+    fs.mkdirSync(storeIn(a));
+    const run = upgradeAll(home, fakeTool("bun", 0));
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain("crank-mem: could not scan (");
+    expect(run.stdout.split("→ .crank/code.db")).toHaveLength(2);
+    expect(fs.statSync(storeIn(b)).isFile()).toBe(true);
+  });
+
+  // Added in our line (see ATTRIBUTION.md; Codex review on our PR #8): a throw in one project's
+  // repair, such as a config.json that is a directory, is that project's failure, not the batch's.
   test("a project whose config cannot be read still lets the others repair, and exits 1", () => {
     const { home, a, b } = twoProjects();
     const config = path.join(a, ".crank/config.json");
     fs.rmSync(config);
     fs.mkdirSync(config);
     const run = upgradeAll(home, fakeTool("bun", 0));
-    expect(run.stderr).toContain(`${a}: failed (`);
+    // CRK-REQ-008 (Kate, round 5): the line names the root and the reason.
+    expect(run.stderr).toContain(`${a}: failed (EISDIR`);
+    const line = run.stderr.split("\n").find((l) => l.startsWith(`${a}: failed (`));
+    expect(line?.endsWith(")")).toBe(true);
     expect(vendored(b)).toBe(cliVersion());
     expect(run.status).toBe(1);
-  });
-
-  const V1_INDEX = '{"version":1,"meta":{"lastScanned":null,"fileCount":0},"files":{}}';
-  const indexOf = (root: string) => path.join(root, ".crank/anatomy-index.json");
-
-  test("a project whose index predates version 2 is scanned; a current one is not", () => {
-    const { home, a, b } = twoProjects();
-    fs.writeFileSync(indexOf(b), V1_INDEX);
-    const aBefore = fs.readFileSync(indexOf(a));
-    const run = upgradeAll(home, fakeTool("bun", 0));
-    expect(run.status).toBe(0);
-    expect(run.stdout.split("full scan complete")).toHaveLength(2);
-    expect(JSON.parse(fs.readFileSync(indexOf(b), "utf-8")).version).toBe(2);
-    expect(fs.readFileSync(indexOf(a))).toEqual(aBefore);
-  });
-
-  test("a project whose scan throws does not stop the next one", () => {
-    const { home, a, b } = twoProjects();
-    fs.rmSync(indexOf(a));
-    fs.mkdirSync(indexOf(a));
-    fs.writeFileSync(indexOf(b), V1_INDEX);
-    const run = upgradeAll(home, fakeTool("bun", 0));
-    expect(run.status).toBe(0);
-    expect(run.stderr).toContain("crank-mem: could not scan (");
-    expect(JSON.parse(fs.readFileSync(indexOf(b), "utf-8")).version).toBe(2);
   });
 });
 

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
 import * as path from "node:path";
+import { readJsonObject } from "../hooks/lib/config.ts";
 import { crankHome, ensureCrankHome, writeJsonAtomic } from "../hooks/lib/user-state.ts";
 import { parseArgs, positive, stringFlag } from "./args.ts";
 import { COMMANDS } from "./commands.ts";
@@ -11,7 +11,8 @@ import { CHECK_EVERY_MS, printUpdateNotice } from "./updates.ts";
 import { cliVersion } from "./version.ts";
 
 // `crank-mem dashboard`: serve the built dashboard on 127.0.0.1 until a
-// signal. Its only write is <crank home>/dashboard.json, the session token.
+// signal. Its only write is <crank home>/dashboard.json: the session token,
+// and this process's pid and version, which keep its copy from being pruned.
 
 export const TOKEN_FILE = "dashboard.json";
 const TOKEN = /^[0-9a-f]{64}$/;
@@ -28,12 +29,8 @@ function portFrom(value: string | boolean | undefined): number | null {
 /** The stored token, or a fresh one written at mode 0600 when the file is missing or bad. */
 function sessionToken(): string {
   const file = path.join(crankHome(), TOKEN_FILE);
-  try {
-    const stored = JSON.parse(fs.readFileSync(file, "utf-8"))?.token;
-    if (typeof stored === "string" && TOKEN.test(stored)) return stored;
-  } catch {
-    // A missing or unparsable file gets a fresh token below.
-  }
+  const stored = readJsonObject(file)?.token;
+  if (typeof stored === "string" && TOKEN.test(stored)) return stored;
   const token = crypto.randomBytes(32).toString("hex");
   ensureCrankHome();
   writeJsonAtomic(file, { token }, { mode: 0o600 });
@@ -94,14 +91,21 @@ export async function run(args: string[]): Promise<number> {
     return 1;
   }
 
+  // Install the signal handlers before the startup line: until a handler exists, SIGTERM has
+  // its default action and kills the process, so a caller that stops the dashboard as soon as
+  // the line appears would race the sync work below (the update notice reads files).
+  const stopped = new Promise<number>((resolve) => {
+    const stop = () => void server.close().then(() => resolve(0));
+    process.once("SIGTERM", stop);
+    process.once("SIGINT", stop);
+  });
+
+  const tokenFile = path.join(crankHome(), TOKEN_FILE);
+  writeJsonAtomic(tokenFile, { token, pid: process.pid, version: cliVersion() }, { mode: 0o600 });
   const url = `http://127.0.0.1:${server.port}/?token=${token}`;
   console.log(`crank-mem dashboard: ${url}`);
   printUpdateNotice();
   if (flags["no-open"] !== true) openBrowser(url);
 
-  return new Promise((resolve) => {
-    const stop = () => void server.close().then(() => resolve(0));
-    process.once("SIGTERM", stop);
-    process.once("SIGINT", stop);
-  });
+  return stopped;
 }

@@ -1,21 +1,29 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
+import type * as sqlite from "node:sqlite";
+import { transaction } from "./transaction.ts";
 import type { CrankConfig } from "./config.ts";
-import { activePaths, type AnatomyIndex, type Churn, type FileEntry } from "./store.ts";
 import { debugEvent } from "./debug.ts";
 import { isIndexableName } from "./indexable.ts";
 
-// Git listing and churn-driven index activity: the walk's git listing, the churn
-// cache and the write pins it settles.
+// Git listing and churn-driven activity: the walk's git listing, the churn list and the write
+// pins it settles in code.db.
+
+interface Churn {
+  /** HEAD sha the list was computed at; a moved HEAD recomputes it. */
+  head: string;
+  /** Indexable paths changed most often in recent commits, most first. */
+  paths: string[];
+}
 
 // A large repo's ls-files listing can pass the 1 MiB default maxBuffer.
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
-// walkProject runs before the refresh deadline is checked, so git gets its own.
+// The walk runs before the refresh deadline is checked, so git gets its own.
 const GIT_TIMEOUT_MS = 500;
 
 /** Run git in rootDir; on failure, the error code or exit status instead of stdout. Never throws. */
-export function runGit(
+function runGit(
   rootDir: string,
   args: string[],
   timeoutMs: number,
@@ -35,11 +43,11 @@ export function runGit(
 
 /**
  * True when `rootDir` or any ancestor holds `.git` (a directory, or a file for worktrees and
- * submodules). A filesystem walk, not a git call, so it still answers when git itself fails.
+ * submodules). A filesystem walk, not a git call.
  *
- * Added in aegis/safety-fixes (see ATTRIBUTION.md): the old check looked for `.git` in
- * `rootDir` only, so a project rooted in a monorepo subdirectory was treated as "not a repo"
- * and walked without its .gitignore.
+ * Added in our line (see ATTRIBUTION.md): checking `.git` in `rootDir` only treated a project
+ * rooted in a monorepo subdirectory as outside git, so its walk ignored every .gitignore and
+ * its churn list stayed empty.
  */
 export function insideGitRepo(rootDir: string): boolean {
   let dir = path.resolve(rootDir);
@@ -52,21 +60,18 @@ export function insideGitRepo(rootDir: string): boolean {
 }
 
 /**
- * Tracked plus untracked-but-not-ignored paths under `rootDir`, relative to it; null outside
- * any git repository; "failed" when `rootDir` is inside a repository but git fails.
- *
- * Run from `rootDir`, `git ls-files` lists only that subtree, relative to it, and applies every
- * applicable ignore file, the enclosing repository's included. Callers must treat "failed" as
- * "do not know what is ignored" and keep what they have rather than walk unfiltered.
+ * Tracked plus untracked-but-not-ignored paths under `rootDir`, relative to it, or null outside
+ * any git repository or when git fails. Run from `rootDir`, `git ls-files` lists only that
+ * subtree and applies every applicable ignore file, an enclosing repository's included.
  * Submodules list as one path (a directory, dropped by the isFile check), so their contents are
  * never indexed. An unmerged path lists once per conflict stage, so the listing is deduplicated.
  */
-export function gitListing(rootDir: string): string[] | null | "failed" {
+export function gitListing(rootDir: string): string[] | null {
   if (!insideGitRepo(rootDir)) return null;
   const r = runGit(rootDir, ["ls-files", "-co", "--exclude-standard", "-z"], GIT_TIMEOUT_MS);
   if ("error" in r) {
-    debugEvent("walk-refused", { reason: r.error });
-    return "failed";
+    debugEvent("walk-fallback", { reason: r.error });
+    return null;
   }
   return [...new Set(r.stdout.split("\0").filter(Boolean))];
 }
@@ -76,6 +81,8 @@ const CHURN_COMMITS = 300;
 // work happens, and a few of them can make most of a repo's file touches.
 const CHURN_BULK_FILES = 50;
 const CHURN_KEEP = 100;
+/** Written files kept pinned; the rest lose their write count. */
+const MAX_PINS = 100;
 
 /**
  * The indexable paths changed most often in the last CHURN_COMMITS commits,
@@ -99,7 +106,7 @@ function churnFor(
   const log = runGit(
     rootDir,
     // --relative: paths relative to rootDir and limited to it, so a monorepo subdirectory
-    // project counts only its own files, under the names its index uses.
+    // project counts only its own files, under the names its listing uses.
     ["log", `-n${CHURN_COMMITS}`, "-z", "--name-only", "--relative", "--format=%x1e"],
     GIT_TIMEOUT_MS,
   );
@@ -124,30 +131,48 @@ function churnFor(
   return { head, paths };
 }
 
-/**
- * Refresh the churn cache, unpin files the churn list now carries or that fall
- * past MAX_PINS, and return the paths the walk takes first.
- */
-export function updateActivity(
-  rootDir: string,
-  config: CrankConfig,
-  index: AnatomyIndex,
-): string[] {
-  const churn = churnFor(rootDir, config, index.meta.churn);
-  if (churn) index.meta.churn = churn;
-  else delete index.meta.churn;
-  const inChurn = new Set(churn?.paths);
-  for (const [rel, entry] of Object.entries(index.files))
-    if (inChurn.has(rel)) delete entry.writeCount;
-  const active = activePaths(index);
-  const kept = new Set(active);
-  for (const [rel, entry] of Object.entries(index.files))
-    if (!kept.has(rel)) delete entry.writeCount;
-  return active;
+const CHURN_META = "churn";
+
+/** The churn list `writeActivity` last stored in `meta`; undefined when none is stored or it does not parse. */
+export function readChurn(db: sqlite.DatabaseSync): Churn | undefined {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(CHURN_META) as
+    | { value: string }
+    | undefined;
+  if (!row) return undefined;
+  try {
+    const churn = JSON.parse(row.value) as Partial<Churn> | null;
+    if (typeof churn?.head === "string" && Array.isArray(churn.paths))
+      return { head: churn.head, paths: churn.paths.filter((p) => typeof p === "string") };
+  } catch {
+    // An unreadable value is recomputed.
+  }
+  return undefined;
 }
 
-/** A fresh entry keeps the write pin of the entry it replaces. */
-export function keepPin(entry: FileEntry, prior: FileEntry | undefined): FileEntry {
-  if (prior?.writeCount) entry.writeCount = prior.writeCount;
-  return entry;
+/**
+ * The one writer of activity into code.db: the churn list (as `files.churn_rank` and the list
+ * and its HEAD in `meta`), then the unpin rule: a file the
+ * churn list carries, or one outside the MAX_PINS most recently modified written files, loses
+ * its write count. Git runs before the write lock is taken.
+ */
+export function writeActivity(db: sqlite.DatabaseSync, rootDir: string, config: CrankConfig): void {
+  const churn = churnFor(rootDir, config, readChurn(db));
+  transaction(db, () => {
+    db.exec("UPDATE files SET churn_rank = NULL WHERE churn_rank IS NOT NULL");
+    if (churn) {
+      const rank = db.prepare("UPDATE files SET churn_rank = ? WHERE path = ?");
+      for (const [i, rel] of churn.paths.entries()) rank.run(i, rel);
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(
+        CHURN_META,
+        JSON.stringify(churn),
+      );
+    } else {
+      db.prepare("DELETE FROM meta WHERE key = ?").run(CHURN_META);
+    }
+    db.exec("UPDATE files SET write_count = 0 WHERE write_count > 0 AND churn_rank IS NOT NULL");
+    db.prepare(
+      `UPDATE files SET write_count = 0 WHERE write_count > 0 AND path NOT IN
+         (SELECT path FROM files WHERE write_count > 0 ORDER BY mtime_ms DESC, path LIMIT ?)`,
+    ).run(MAX_PINS);
+  });
 }

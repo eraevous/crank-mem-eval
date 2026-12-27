@@ -16,7 +16,7 @@ import {
   type InstallItem,
   type Report,
 } from "./install-support.ts";
-import { AGENTS } from "./agents.ts";
+import { claudeWiring, codexWiring } from "./install-agents.ts";
 import { crankGitignore, gitIgnoreState } from "./install-gitignore.ts";
 
 // The ordered list of everything crank-mem installs into a project. Each
@@ -87,7 +87,7 @@ const cerebrum: InstallItem = {
     });
     if (seeded || r.failed) return r;
     // 0.8.1 and earlier seeded the cerebrum with a protocol preamble telling
-    // agents how to keep it; consolidation keeps it now, so an unedited copy of
+    // agents how to keep it; consolidation keeps cerebrum, so an unedited copy of
     // that preamble gives way to the current template's. An edited one is the
     // user's and stays. latin1 maps each byte to one char, so the body's bytes
     // survive the rewrite even when they are not valid UTF-8.
@@ -108,15 +108,14 @@ const cerebrum: InstallItem = {
   remove: () => report(),
 };
 
+function ensureRegistered({ root }: InstallContext): Report {
+  registerProject(root);
+  return report();
+}
+
 const registry: InstallItem = {
-  apply({ root }) {
-    registerProject(root);
-    return report();
-  },
-  repair({ root }) {
-    registerProject(root);
-    return report();
-  },
+  apply: ensureRegistered,
+  repair: ensureRegistered,
   remove({ root }) {
     unregisterProject(root);
     return report();
@@ -125,8 +124,8 @@ const registry: InstallItem = {
 
 const ITEMS: InstallItem[] = [
   vendoredHooks,
-  // Each agent adapter's wiring, in registry order (ADR 0016).
-  ...AGENTS.map((agent) => agent.wiring),
+  claudeWiring,
+  codexWiring,
   crankGitignore,
   gitIgnoreState,
   cerebrum,

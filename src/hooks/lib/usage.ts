@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isObj, isSensitiveFile } from "./config.ts";
-import type { HookPayload } from "./hook-io.ts";
-import { agentFor } from "./payload-adapters.ts";
+import { isCodexPayload, type HookPayload } from "./hook-io.ts";
+import { withLock } from "./lock.ts";
 import { memoryPath } from "./memory.ts";
 
 // One JSON line per use of a memory or code channel, appended to the
@@ -12,6 +12,8 @@ import { memoryPath } from "./memory.ts";
 
 export const USAGE_FILE = "usage.jsonl";
 export const USAGE_ROTATED_FILE = "usage.1.jsonl";
+/** Held while one writer rotates, so writers racing at the limit rotate once. */
+export const USAGE_LOCK_FILE = "usage.lock";
 /** An append that would take usage.jsonl past this first renames it to USAGE_ROTATED_FILE. */
 const USAGE_MAX_BYTES = 4 * 1024 * 1024;
 /** Every list in a line, nested ones included, keeps only its first USAGE_MAX_LIST entries. */
@@ -83,7 +85,22 @@ export type UsageEvent =
       capped: boolean;
       outcome: CodeOutcome;
       ms: number;
-    };
+    }
+  | ({ channel: "callers"; symbol: string } & GraphUsage)
+  | ({ channel: "callees"; symbol: string } & GraphUsage)
+  | ({ channel: "impact"; symbol: string | null } & GraphUsage)
+  | ({ channel: "anatomy"; from: string | null } & GraphUsage);
+
+/** The fields the graph commands record beside their channel: `pending` counts the files not yet parsed. */
+export type GraphUsage = {
+  path: string | null;
+  matches: number;
+  chars: number;
+  capped: boolean;
+  pending: number;
+  outcome: CodeOutcome;
+  ms: number;
+};
 
 export type UsageLine = UsageEvent & UsageActor & { v: 1; ts: number };
 
@@ -95,10 +112,10 @@ function capLists(value: unknown): unknown {
   return value;
 }
 
-/** The event with a top-level `file` or `path` whose basename is sensitive set to null. */
+/** The event with a top-level `file`, `path` or `from` whose basename is sensitive set to null. */
 function dropSensitive(event: UsageEvent): UsageEvent {
   const fields: Record<string, unknown> = { ...event };
-  for (const key of ["file", "path"]) {
+  for (const key of ["file", "path", "from"]) {
     const value = fields[key];
     if (typeof value === "string" && isSensitiveFile(path.basename(value))) fields[key] = null;
   }
@@ -106,8 +123,30 @@ function dropSensitive(event: UsageEvent): UsageEvent {
 }
 
 /**
+ * Renames `file` to USAGE_ROTATED_FILE under USAGE_LOCK_FILE, re-checking the size inside the
+ * lock, so of the writers that crossed the limit together exactly one rotates. A writer that
+ * finds the lock taken, or the file already gone, skips the rotation and only appends.
+ */
+function rotate(file: string, bytes: number): void {
+  const dir = path.dirname(file);
+  withLock(
+    dir,
+    0,
+    () => {
+      try {
+        if (fs.statSync(file).size + bytes <= USAGE_MAX_BYTES) return;
+        fs.renameSync(file, path.join(dir, USAGE_ROTATED_FILE));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    },
+    USAGE_LOCK_FILE,
+  );
+}
+
+/**
  * Append one usage line for `root`'s store, rotating the file first when the line would take it
- * past USAGE_MAX_BYTES. A sensitive `file` or `path` is recorded as null. Never throws.
+ * past USAGE_MAX_BYTES. A sensitive `file`, `path` or `from` is recorded as null. Never throws.
  */
 export function recordUsage(root: string, actor: UsageActor, event: UsageEvent): void {
   try {
@@ -120,19 +159,18 @@ export function recordUsage(root: string, actor: UsageActor, event: UsageEvent):
     } catch {
       // No usage.jsonl yet: size stays 0 and this line starts the file.
     }
-    if (size + Buffer.byteLength(line, "utf-8") > USAGE_MAX_BYTES) {
-      fs.renameSync(file, path.join(path.dirname(file), USAGE_ROTATED_FILE));
-    }
+    const bytes = Buffer.byteLength(line, "utf-8");
+    if (size + bytes > USAGE_MAX_BYTES) rotate(file, bytes);
     fs.appendFileSync(file, line);
   } catch {
-    // Advisory: a read-only .crank/ or a full disk loses this line, never the hook.
+    // Advisory: see the module header.
   }
 }
 
 /** The agent and session a hook payload names. */
 export function hookActor(payload: HookPayload): UsageActor {
   return {
-    agent: agentFor(payload).name,
+    agent: isCodexPayload(payload) ? "codex" : "claude",
     session: typeof payload.session_id === "string" ? payload.session_id : null,
   };
 }
@@ -172,6 +210,10 @@ function isUsageLine(line: unknown): line is UsageLine {
     case "subagent-start":
     case "outline":
     case "unfold":
+    case "callers":
+    case "callees":
+    case "impact":
+    case "anatomy":
       return true;
     default:
       return false;

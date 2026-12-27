@@ -7,23 +7,7 @@ import {
   MEMORY_RECENT_COUNT,
   PREFS_TOKEN_CAP,
 } from "../src/hooks/lib/injection.ts";
-import { emptyIndex, type AnatomyIndex } from "../src/hooks/lib/store.ts";
 import { estimateProseTokens } from "../src/hooks/lib/tokens.ts";
-
-function fixtureIndex(fileCount: number): AnatomyIndex {
-  const idx = emptyIndex();
-  for (let i = 0; i < fileCount; i++) {
-    idx.files[`src/dir${i % 5}/file${i}.ts`] = {
-      description: `Module ${i} that does a reasonably descriptive thing`,
-      tokens: 100 + i,
-      size: 400,
-      mtimeMs: 1,
-      symbols: [{ name: `f${i}`, kind: "fn", startLine: 1, endLine: 10, tokens: 90 }],
-    };
-  }
-  idx.meta.fileCount = fileCount;
-  return idx;
-}
 
 const CEREBRUM = `# Cerebrum
 
@@ -250,7 +234,7 @@ describe("composeInjection", () => {
       { length: 25 },
       (_, i) => `${String(i + 1).padStart(4, "0")}-decision-${i + 1}.md`,
     ),
-    index: fixtureIndex(30),
+    graph: { files: 30, pending: 0, gaps: [] as string[] },
     adrPath: "docs/adr",
   };
 
@@ -272,24 +256,13 @@ describe("composeInjection", () => {
     expect((out.match(/^- \d{4}-/gm) ?? []).length).toBe(ADR_RECENT_COUNT);
   });
 
-  test("points at anatomy.md with a file count instead of listing files", () => {
-    const out = composeInjection({ ...sources, index: fixtureIndex(200) }, 8192).text;
-    expect(out).toContain("`.crank/anatomy.md` indexes 200 file(s)");
-    expect(out).toContain("That is every indexable file in the project.");
-    expect(out).toContain("symbol line ranges before slice-reading a large");
-    // The map itself must not be recited — no indexed filename, no token annotation.
-    expect(out).not.toContain("file7.ts");
-    expect(out).not.toMatch(/~\d+ tok/);
-  });
-
-  // The reason the map is a pointer: Claude Code swaps an injection past 10,000
-  // characters of additionalContext for a 2,000-character preview (ADR 0005),
-  // so size must not track file count.
-  test("stays small and near-constant as the project grows", () => {
-    const small = composeInjection({ ...sources, index: fixtureIndex(3) }, 8192).text;
-    const large = composeInjection({ ...sources, index: fixtureIndex(5000) }, 8192).text;
-    expect(Buffer.byteLength(large, "utf-8")).toBeLessThan(4096);
-    expect(Buffer.byteLength(large) - Buffer.byteLength(small)).toBeLessThan(64);
+  test("the pointer adds the parsing clause, then the gap clause for the three biggest gaps", () => {
+    const graph = { files: 9, pending: 4, gaps: [".lua", ".dart", ".zig", ".sql"] };
+    const out = composeInjection({ ...sources, graph }, 8192).text;
+    expect(out).toContain(
+      "symbol line ranges (symbols for 4 files are still being parsed) (no symbol ranges for .lua, .dart, .zig files); use it before",
+    );
+    expect(out).not.toContain(".sql");
   });
 
   test("symbols never appear in injection", () => {
@@ -399,17 +372,22 @@ describe("composeInjection", () => {
 
     test("instructions survive a budget too small to hold them", () => {
       const out = composeInjection(sources, 10).text;
-      expect(out).toContain("symbol line ranges before slice-reading a large");
+      expect(out).toContain("`crank-mem anatomy [<dir>]` lists the project's 30 file(s)");
     });
   });
 
   test("no cerebrum / no ADRs still yields instructions and the pointer", () => {
     const out = composeInjection(
-      { cerebrumMd: null, adrFilenames: [], index: fixtureIndex(3), adrPath: "docs/adr" },
+      {
+        cerebrumMd: null,
+        adrFilenames: [],
+        graph: { files: 3, pending: 0, gaps: [] },
+        adrPath: "docs/adr",
+      },
       8192,
     ).text;
     expect(out).toContain("crank-mem (project memory)");
-    expect(out).toContain("`.crank/anatomy.md` indexes 3 file(s)");
+    expect(out).toContain("`crank-mem anatomy [<dir>]` lists the project's 3 file(s)");
     expect(out).not.toContain("## Cerebrum");
     expect(out).not.toContain("## ADRs");
   });

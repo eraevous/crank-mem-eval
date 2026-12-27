@@ -34,18 +34,19 @@ const PEM =
 
 // Each keeps group 1 (the key and its punctuation) and masks group 2 (the value).
 // A value runs to the next whitespace, quote, backslash, comma or semicolon.
-// The key word may follow a prefix joined by `_` or `-`, as environment variables
-// name them (GITHUB_TOKEN, DB_PASSWORD, OPENAI_API_KEY). Without the prefix, `\b`
-// never fires between `_` and the key word, so those values went through unmasked.
-// The key word must still end the name: `max_tokens` and `token_count` stay as they are.
-// The match starts only where a name starts, not at every `-` inside one, so a long
-// hyphenated run is scanned once rather than once per hyphen. A name may follow
-// leading hyphens, as a command-line flag does (`--password=…`, `--api-key=…`):
-// the lookbehind refuses a start only when a name character comes before those hyphens,
-// and the lookahead keeps it from being tried inside a run of hyphens.
+// Added in our line (see ATTRIBUTION.md): the first pattern starts only where a name starts,
+// not at every `-` inside one (`(?=[a-z0-9])` plus a lookbehind that refuses a start after a
+// name character and any hyphens), so a long hyphenated run is scanned once rather than once
+// per hyphen. Leading hyphens still start a name, as a command-line flag does (`--password=`),
+// and prefix separators may repeat (`APP__SECRET`, `foo--password`).
 const KEYED_VALUES: RegExp[] = [
-  /(?=[a-z0-9])(?<![a-z0-9_]-*)((?:[a-z0-9]+[_-]+)*(?:password|passwd|pwd|secret|secret_key|api_key|apikey|api-key|access_token|auth_token|token|aws_secret_access_key|aws_session_token)\b\\?["']?\s*[:=]\s*\\?["']?)([^\s"'\\,;]+)/gi,
-  /\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)([^\s@/]+)(?=@)/gi,
+  /(?=[a-z0-9])(?<![a-z0-9_]-*)((?:[a-z0-9]+[_-]+)*(?:password|passwd|pwd|secret|api_key|apikey|api-key|access_token|auth_token|token|aws_secret_access_key|aws_session_token)(?:[_-]key)?\b\\?["']?\s*[:=]\s*\\?["']?)([^\s"'\\,;]+)/gi,
+  // Added in our line, with the anchor above: the URL pattern is tried only where `://` follows,
+  // and the scheme is checked behind that point, so a long run of scheme characters is read once
+  // rather than once per start inside it. It masks exactly what v0.16's
+  // `\b[a-z][a-z0-9+.-]*://` form masked, schemes of any length included; group 1 now holds
+  // `://user:` instead of `scheme://user:`, which `$1` puts back unchanged.
+  /(?=:\/\/)(?<=\b[a-z][a-z0-9+.-]*)(:\/\/[^\s:/@]+:)([^\s@/]+)(?=@)/gi,
   /\b(authorization\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?)([^\s"'\\,;]+)/gi,
 ];
 

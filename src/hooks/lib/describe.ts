@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-// One-line file descriptions for the anatomy index. First hit wins:
+// One-line file descriptions for code.db's files table. First hit wins:
 // package.json "description", known filename, any .json "description",
 // markdown heading, Python module docstring, comments above the first line of
 // code, first declaration. Reads at most HEAD_BYTES; result capped at
@@ -14,7 +14,6 @@ export const MAX_DESC_CHARS = 150;
 const C_FAMILY = new Set([".c", ".h", ".cc", ".cpp", ".hpp", ".hh", ".cxx", ".m", ".mm"]);
 // Data files have no prose header: only a JSON "description" field describes them.
 const DATA_EXTENSIONS = new Set([".json", ".jsonl", ".ndjson", ".csv", ".tsv"]);
-// Copyright and license text.
 const BOILERPLATE =
   /copyright|\(c\)|©|licen[cs]e|spdx|this file is part of|all rights reserved|free software/i;
 // Tool directives that live in comments but describe nothing.
@@ -79,6 +78,43 @@ function fromModuleDocstring(head: string): string | null {
   );
 }
 
+interface CommentLine {
+  text: string;
+  inBlock: boolean;
+  /** The line closes a comment run: a block's end, a blank line, a shebang or a directive. */
+  endsRun: boolean;
+}
+
+/** One line inside or opening a `/* *\/` block; null when code follows the `*\/`. */
+function blockCommentLine(line: string, inBlock: boolean): CommentLine | null {
+  const body = inBlock ? line : line.slice(2);
+  const end = body.indexOf("*/");
+  if (end < 0) return { text: body.replace(/^\*+|\*+$/g, ""), inBlock: true, endsRun: false };
+  if (body.slice(end + 2).trim()) return null; // code follows on the same line
+  return { text: body.slice(0, end).replace(/^\*+|\*+$/g, ""), inBlock: false, endsRun: true };
+}
+
+/** Classifies one line of the leading comments; null at the first line of code. */
+function commentLine(raw: string, inBlock: boolean, cFamily: boolean): CommentLine | null {
+  const line = raw.trim();
+  let parsed: CommentLine | null;
+  if (inBlock || line.startsWith("/*")) {
+    parsed = blockCommentLine(line, inBlock);
+  } else if (line.startsWith("//")) {
+    parsed = { text: line.replace(/^\/+!?/, ""), inBlock: false, endsRun: false };
+  } else if (line.startsWith("#") && !cFamily && !line.startsWith("#!")) {
+    parsed = { text: line.replace(/^#+/, ""), inBlock: false, endsRun: false };
+  } else if (line && !line.startsWith("#")) {
+    return null;
+  } else {
+    // blank line, shebang or C preprocessor directive
+    return { text: "", inBlock: false, endsRun: true };
+  }
+  if (!parsed) return null;
+  const text = parsed.text.trim();
+  return { ...parsed, text: cFamily && text.startsWith("#") ? "" : text }; // commented-out directive
+}
+
 /**
  * First useful line of the `//`, `#` and `/* *\/` comments above the first
  * line of code. Skips directives and punctuation-only lines; copyright or
@@ -89,31 +125,13 @@ function fromLeadingComments(head: string, cFamily: boolean): string | null {
   let inBlock = false;
   let skipping = false;
   for (const raw of head.split("\n")) {
-    let line = raw.trim();
-    let endsRun = false;
-    if (inBlock || line.startsWith("/*")) {
-      if (!inBlock) line = line.slice(2);
-      const end = line.indexOf("*/");
-      inBlock = end < 0;
-      endsRun = !inBlock;
-      if (endsRun && line.slice(end + 2).trim()) break; // code follows on the same line
-      if (endsRun) line = line.slice(0, end);
-      line = line.replace(/^\*+|\*+$/g, "");
-    } else if (line.startsWith("//")) {
-      line = line.replace(/^\/+!?/, "");
-    } else if (line.startsWith("#") && !cFamily && !line.startsWith("#!")) {
-      line = line.replace(/^#+/, "");
-    } else if (line && !line.startsWith("#")) {
-      break;
-    } else {
-      line = ""; // blank line, shebang or C preprocessor directive
-      endsRun = true;
-    }
-    line = line.trim();
-    if (cFamily && line.startsWith("#")) line = ""; // commented-out directive
-    if (BOILERPLATE.test(line)) skipping = true;
-    else if (!skipping && /[\p{L}\p{N}]/u.test(line) && !DIRECTIVE.test(line)) return line;
-    if (endsRun) skipping = false;
+    const line = commentLine(raw, inBlock, cFamily);
+    if (!line) break;
+    inBlock = line.inBlock;
+    if (BOILERPLATE.test(line.text)) skipping = true;
+    else if (!skipping && /[\p{L}\p{N}]/u.test(line.text) && !DIRECTIVE.test(line.text))
+      return line.text;
+    if (line.endsRun) skipping = false;
   }
   return null;
 }
@@ -128,31 +146,51 @@ function fromDeclaration(head: string): string | null {
 }
 
 export function describeFile(filePath: string): string {
-  const base = path.basename(filePath).toLowerCase();
-  const known = KNOWN_FILENAMES[base];
-
   let head: string;
   try {
     head = readHead(filePath);
   } catch {
-    return known ?? "";
+    return KNOWN_FILENAMES[path.basename(filePath).toLowerCase()] ?? "";
   }
+  return describeHead(filePath, head);
+}
 
+/**
+ * `describeFile` over bytes the caller already read, so the gate's one descriptor is the only open
+ * (`scanner.ts` → `fileFacts`). Uses the first HEAD_BYTES of `content`, as `describeFile` reads them.
+ */
+export function describeContent(filePath: string, content: Buffer): string {
+  return describeHead(filePath, content.toString("utf-8", 0, Math.min(content.length, HEAD_BYTES)));
+}
+
+function describeHead(filePath: string, head: string): string {
+  const base = path.basename(filePath).toLowerCase();
+  const known = KNOWN_FILENAMES[base];
   const ext = path.extname(base);
   if (base === "package.json") {
     // Prefer the manifest's own description over the generic label.
-    try {
-      const desc = JSON.parse(head).description;
-      if (typeof desc === "string" && desc) return cap(desc);
-    } catch {}
+    const desc = jsonDescription(head);
+    if (desc) return desc;
   }
   if (known) return known;
   if (ext === ".json") {
-    try {
-      const desc = JSON.parse(head).description;
-      if (typeof desc === "string" && desc) return cap(desc);
-    } catch {}
+    const desc = jsonDescription(head);
+    if (desc) return desc;
   }
+  return proseDescription(head, ext) ?? "";
+}
+
+/** A JSON document's "description" string, capped; null when it has none. */
+function jsonDescription(head: string): string | null {
+  try {
+    const desc = JSON.parse(head).description;
+    if (typeof desc === "string" && desc) return cap(desc);
+  } catch {}
+  return null;
+}
+
+/** Markdown heading for prose files, then docstring, comments or declaration for code. */
+function proseDescription(head: string, ext: string): string | null {
   if (ext === ".md" || ext === ".rst" || ext === ".adoc" || ext === ".txt") {
     const d = fromMarkdown(head);
     if (d) return cap(d);
@@ -160,7 +198,7 @@ export function describeFile(filePath: string): string {
   if (DATA_EXTENSIONS.has(ext)) return "";
   const docstring = ext === ".py" || ext === ".pyi" ? fromModuleDocstring(head) : null;
   const d = docstring ?? fromLeadingComments(head, C_FAMILY.has(ext)) ?? fromDeclaration(head);
-  return d ? cap(d) : "";
+  return d ? cap(d) : null;
 }
 
 /** True when one of the file's first lines is a generator banner. */
